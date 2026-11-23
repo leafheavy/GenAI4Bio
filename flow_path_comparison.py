@@ -71,14 +71,7 @@ class VelocitySlice:
     squared_velocity_gap_per_gene: float
 
 
-def _load_prepared_calibration(
-    args: argparse.Namespace, source, test_indices: np.ndarray
-) -> CalibrationRankEvaluation:
-    try:
-        from .prepare_observed_calibration import SharedTranslation
-    except ImportError:
-        from prepare_observed_calibration import SharedTranslation
-
+def _calibration_metadata(args: argparse.Namespace, source, test_indices: np.ndarray):
     root = Path(args.calibration_dir).expanduser()
     metadata = load_json(root / "calibration.json")
     source_info = load_json(Path(args.source_run_dir).expanduser().resolve() / "data_info.json")
@@ -93,13 +86,25 @@ def _load_prepared_calibration(
         or metadata.get("target_test_indices") != np.sort(test_indices).tolist()
     ):
         raise ValueError("Prepared calibration differs from the evaluation dataset, fold or held-out split.")
+    return root, metadata
+
+
+def _load_prepared_calibration(
+    args: argparse.Namespace, source, test_indices: np.ndarray
+) -> CalibrationRankEvaluation:
+    try:
+        from .prepare_observed_calibration import SharedTranslation
+    except ImportError:
+        from prepare_observed_calibration import SharedTranslation
+
+    root, metadata = _calibration_metadata(args, source, test_indices)
     observed = np.load(root / "source_observed_test.npy", allow_pickle=False)
     candidates = {item["name"]: SharedTranslation(float(item["delta"])) for item in metadata["candidates"]}
     bandwidth = float(metadata["mmd_bandwidth"])
     if (
         not candidates or not all(np.isfinite(adapter.delta) for adapter in candidates.values())
         or not np.isfinite(bandwidth) or bandwidth <= 0
-        or observed.shape != (len(metadata["source_test_indices"]), len(observed_genes))
+        or observed.shape != (len(metadata["source_test_indices"]), len(metadata["observed_genes"]))
         or not np.isfinite(observed).all()
     ):
         raise ValueError("Invalid candidates, bandwidth or source observations in prepared calibration.")
@@ -161,10 +166,14 @@ def _directions(generator: np.random.Generator, count: int, dimensions: int) -> 
     return waves / np.linalg.norm(waves, axis=1, keepdims=True)
 
 
+def _evaluation_spots(args, test_indices: np.ndarray, random: np.random.Generator) -> np.ndarray:
+    spot_count = min(args.max_spots or len(test_indices), len(test_indices))
+    return np.sort(random.choice(test_indices, size=spot_count, replace=False))
+
+
 def _evaluation_plan(args, test_indices: np.ndarray, dimensions: int):
     random = np.random.default_rng(args.seed)
-    spot_count = min(args.max_spots or len(test_indices), len(test_indices))
-    spots = np.sort(random.choice(test_indices, size=spot_count, replace=False))
+    spots = _evaluation_spots(args, test_indices, random)
     waves = _directions(random, args.rff_features, dimensions)
     probe_waves = _directions(random, max(8, args.rff_features), dimensions)
     times = ((np.arange(args.num_times) + 0.5) / args.num_times).tolist()
@@ -207,6 +216,7 @@ def _path_samples(
     calibration: CalibrationAdapter | None = None,
     include_endpoint: bool = False,
 ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Sample missing-gene paths or just the endpoint with an empty time grid."""
     if calibration is not None:
         observed = ~missing
         target_observed = condition[observed]
@@ -227,10 +237,10 @@ def _path_samples(
             noise_batch.to(condition.device), batch_condition, integration_times
         )[1:]
         # The missing marginal inherits the missing component of the actual ODE derivative.
-        velocity = torch.stack([
-            sampler.vector_field(state, state.new_tensor(time), batch_condition)[:, missing]
-            for time, state in zip(times, path)
-        ])
+        velocity = torch.empty_like(path[:len(times), :, missing])
+        for index, time in enumerate(times):
+            state = path[index]
+            velocity[index] = sampler.vector_field(state, state.new_tensor(time), batch_condition)[:, missing]
         if not include_endpoint:
             path = path[:len(times)]
         if calibration is not None:
@@ -493,9 +503,26 @@ def _compare_time(
     return scores
 
 
+def _endpoint_prediction(samples: np.ndarray) -> np.ndarray:
+    return np.clip((samples.mean(axis=0) + 1.0) / 2.0, 0.0, 1.0)
+
+
 def _endpoint_mse(samples: np.ndarray, truth: np.ndarray, fit_samples: int) -> float:
-    prediction = np.clip((samples[fit_samples:].mean(axis=0) + 1.0) / 2.0, 0.0, 1.0)
+    prediction = _endpoint_prediction(samples[fit_samples:])
     return float(np.mean((prediction - truth) ** 2))
+
+
+def _completion_predictions(args, source, sampler, spots, calibration=None) -> np.ndarray:
+    missing = source.missing_mask.to(source.target_expression.device)
+    predictions = []
+    for _, condition, noise in _spot_inputs(args, source, spots):
+        # Replay the same draws scored by the path experiment, skipping the fit draws.
+        _, _, endpoints = _path_samples(
+            sampler, condition, missing, noise[args.fit_samples:], (), args.batch_size,
+            calibration=calibration, include_endpoint=True,
+        )
+        predictions.append(_endpoint_prediction(endpoints))
+    return np.stack(predictions)
 
 
 def _compare_seed(
@@ -957,6 +984,88 @@ def _run_with_baseline(args: argparse.Namespace, device: torch.device) -> None:
     print(f"Evaluation using the saved baseline at {root} written to {output}.")
 
 
+def _summarize_gene_metrics(scores: pd.DataFrame) -> dict:
+    summaries = {}
+    for metric, column in scores.items():
+        values = column.dropna()
+        summaries[metric] = {
+            "median": float(values.median()) if len(values) else None,
+            "defined_genes": len(values),
+        }
+    return summaries
+
+
+def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> None:
+    try:
+        from .metric import gene_metrics
+        from .prepare_observed_calibration import SharedTranslation
+    except ImportError:
+        from metric import gene_metrics
+        from prepare_observed_calibration import SharedTranslation
+
+    reports = []
+    tables = []
+
+    def record(method, prediction, *, target_seed=None):
+        scores = gene_metrics(truth, prediction, genes=genes)
+        scores = scores.where(np.isfinite(scores))
+        reports.append({
+            "method": method,
+            "target_seed": target_seed,
+            "mse": float(np.mean((prediction - truth) ** 2)),
+            "gene_metrics": _summarize_gene_metrics(scores),
+        })
+        tables.append(scores.assign(method=method, target_seed=target_seed).reset_index())
+        return scores
+
+    for source, sampler, target, test_indices, _, seed in _load_pairs(args, device):
+        if not reports:
+            _, metadata = _calibration_metadata(args, source, test_indices)
+            selected_delta = metadata.get("selected_delta")
+            if type(selected_delta) not in (int, float) or not np.isfinite(selected_delta):
+                raise ValueError("Prepared calibration must have a finite validation-selected delta.")
+            output = ensure_output_dir(args.output_dir)
+            spots = _evaluation_spots(args, test_indices, np.random.default_rng(args.seed))
+            genes = [gene for gene, keep in zip(source.genes, source.missing_mask) if keep]
+            missing = source.missing_mask.to(source.target_expression.device)
+            expression = source.target_expression[spots.tolist()][:, missing].cpu().numpy()
+            truth = np.clip((expression + 1.0) / 2.0, 0.0, 1.0)
+
+            identity = _completion_predictions(args, source, source.sampler, spots)
+            calibrated = identity
+            if selected_delta != 0:
+                calibrated = _completion_predictions(
+                    args, source, source.sampler, spots, SharedTranslation(selected_delta)
+                )
+            identity_scores = record("source_identity", identity)
+            calibrated_scores = record("source_mmd", calibrated)
+            paired = calibrated_scores - identity_scores
+            paired[["RMSE", "JS"]] *= -1
+
+        record("target_supervised", _completion_predictions(args, source, sampler, spots), target_seed=seed)
+        del sampler, target
+
+    table = pd.concat(tables, ignore_index=True)
+    table["target_seed"] = table["target_seed"].astype("Int64")
+    table.to_csv(output / "gene_metrics.csv", index=False)
+    save_json({
+        "settings": vars(args),
+        "preprocessing": source.checkpoint["preprocessing"],
+        "selected_delta": selected_delta,
+        "test_spots": len(test_indices),
+        "evaluated_spots": len(spots),
+        "evaluated_spot_indices": spots.tolist(),
+        "missing_genes": genes,
+        "endpoint_evaluation_draws": args.evaluation_samples,
+        "by_method": reports,
+        "paired_source_mmd_vs_identity": {
+            "delta_mse": reports[0]["mse"] - reports[1]["mse"],
+            "gene_metric_improvement": _summarize_gene_metrics(paired),
+        },
+    }, output / "completion_summary.json")
+    print(f"Gene completion metrics saved to {output}.")
+
+
 def run_comparison(
     args: argparse.Namespace,
     *,
@@ -965,6 +1074,9 @@ def run_comparison(
 ) -> None:
     """Evaluate fitted flows and optionally compare supplied calibrations."""
     device = torch.device("cpu") if args.check_only else resolve_device(args.device)
+    if getattr(args, "completion_metrics", False):
+        _run_completion_metrics(args, device)
+        return
     if getattr(args, "baseline_dir", None):
         _run_with_baseline(args, device)
         return
@@ -1130,6 +1242,10 @@ def main(
     parser.add_argument("--output-dir")
     parser.add_argument("--calibration-dir", help="Evaluate frozen candidates from prepare_observed_calibration.py.")
     parser.add_argument(
+        "--completion-metrics", action="store_true",
+        help="Score held-out genes for the identity source, validation-selected calibration, and each target flow.",
+    )
+    parser.add_argument(
         "--save-baseline-reference", action="store_true",
         help="Save the reference paths and identity endpoint MSE for separate follow-up evaluations.",
     )
@@ -1154,7 +1270,10 @@ def main(
     parser.add_argument("--velocity-spot", type=int, help="Sampled ST row index (default: first sampled row).")
     parser.add_argument("--velocity-arrows", type=int, default=8, help="Maximum arrow pairs per panel.")
     parser.add_argument("--device")
-    parser.add_argument("--max-spots", type=int, default=16, help="Max held-out ST spots (0: all test spots).")
+    parser.add_argument(
+        "--max-spots", type=int,
+        help="Max held-out ST spots (0: all). Defaults to all for completion metrics and 16 otherwise.",
+    )
     parser.add_argument("--num-times", type=int, default=5)
     parser.add_argument("--fit-samples", type=int, default=128)
     parser.add_argument("--evaluation-samples", type=int, default=128)
@@ -1165,11 +1284,13 @@ def main(
     parser.add_argument("--seed", type=int, default=1202)
     parser.add_argument("--allow-failed-performance", action="store_true", help="Allow diagnostic use of completed checkpoints below their validation thresholds.")
     args = parser.parse_args(argv)
+    if args.max_spots is None:
+        args.max_spots = 0 if args.completion_metrics else 16
     if args.statistic_correlation_dataset:
         if (
             args.source_run_dir or args.target_run_dir or args.calibration_dir or args.check_only
             or args.plot_velocity or args.target_target_control or args.baseline_dir
-            or args.save_baseline_reference or calibration is not None
+            or args.save_baseline_reference or args.completion_metrics or calibration is not None
             or rank_evaluation is not None
         ):
             parser.error("Dataset correlation summaries read saved results and run separately from flow evaluation.")
@@ -1192,6 +1313,11 @@ def main(
         parser.error("Flow evaluation requires --source-run-dir and --target-run-dir.")
     if not args.check_only and not args.output_dir:
         parser.error("--output-dir is required for evaluation.")
+    if args.completion_metrics and (
+        not args.calibration_dir or args.check_only or args.plot_velocity
+        or args.target_target_control or args.baseline_dir or args.save_baseline_reference
+    ):
+        parser.error("--completion-metrics requires --calibration-dir and runs separately from path evaluation.")
     if args.save_baseline_reference and (args.check_only or args.plot_velocity or args.baseline_dir):
         parser.error("--save-baseline-reference requires a new numeric source–target evaluation.")
     if args.baseline_dir and (
@@ -1212,12 +1338,16 @@ def main(
             parser.error("Velocity arrow count must be positive and the spot index must be nonnegative.")
         if shutil.which("latex") is None:
             parser.error("--plot-velocity requires LaTeX with amsmath and 'latex' on PATH.")
-    if args.max_spots < 0 or min(args.fold, args.num_times, args.batch_size, args.ode_steps) < 1:
-        parser.error("Max spots must be nonnegative. Fold, times, batch size and ODE steps must be positive.")
-    if min(args.fit_samples, args.evaluation_samples) < 2 or args.rff_features < 0:
-        parser.error("Fit and evaluation require at least two samples each; RFF feature count must be nonnegative.")
-    if not (np.isfinite(args.ridge) and args.ridge > 0) or args.seed < 0:
-        parser.error("Ridge must be positive and finite; seed must be nonnegative.")
+    if args.max_spots < 0 or min(args.fold, args.batch_size, args.ode_steps) < 1 or args.seed < 0:
+        parser.error("Max spots and seed must be nonnegative. Fold, batch size and ODE steps must be positive.")
+    if args.completion_metrics:
+        if args.fit_samples < 0 or args.evaluation_samples < 1:
+            parser.error("Completion metrics require nonnegative fit draws and at least one evaluation draw.")
+    else:
+        if args.num_times < 1 or args.rff_features < 0 or min(args.fit_samples, args.evaluation_samples) < 2:
+            parser.error("Path evaluation requires positive times, nonnegative RFF features and at least two draws per split.")
+        if not (np.isfinite(args.ridge) and args.ridge > 0):
+            parser.error("Ridge must be positive and finite.")
     run_comparison(args, calibration=calibration, rank_evaluation=rank_evaluation)
 
 
