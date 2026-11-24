@@ -14,6 +14,7 @@ import torch
 from scipy.linalg import solve
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist
+from tqdm import tqdm
 
 try:
     from .random_re_masking import build_masked_condition
@@ -554,11 +555,16 @@ def _compare_seed(
     if velocity_slices is not None and dimensions < 2:
         raise ValueError("The velocity plot requires at least two missing genes for PCA.")
     spots, waves, probe_waves, times = _evaluation_plan(args, test_indices, dimensions)
+    spot_inputs = _spot_inputs(args, source, spots)
     baseline_reference = None
     if baseline_reference_path is not None:
         baseline_reference = np.lib.format.open_memmap(
             baseline_reference_path, mode="w+", dtype=_baseline_reference_dtype(args, dimensions),
             shape=(len(spots), len(times)),
+        )
+        spot_inputs = tqdm(
+            spot_inputs, total=len(spots), desc=f"Fold {args.fold}, target seed {target_seed}",
+            unit="spot", dynamic_ncols=True,
         )
     plot_spot = None
     if velocity_slices is not None:
@@ -570,7 +576,7 @@ def _compare_seed(
     candidate_path_loss = dict.fromkeys(rank_candidates, 0.0)
     baseline_mse = 0.0
     candidate_mse = dict.fromkeys(rank_candidates, 0.0)
-    for spot_number, (spot, condition, noise) in enumerate(_spot_inputs(args, source, spots)):
+    for spot_number, (spot, condition, noise) in enumerate(spot_inputs):
         if velocity_slices is not None and spot != plot_spot:
             # Advance the same noise stream as the numeric comparison.
             continue
