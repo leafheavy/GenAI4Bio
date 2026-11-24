@@ -17,11 +17,19 @@ from scipy.spatial.distance import cdist
 
 try:
     from .random_re_masking import build_masked_condition
-    from .source_flow import SourceFlowODESampler, load_source_flow_checkpoint, load_source_flow_run
+    from .source_flow import (
+        TARGET_ALL_SPOTS, TARGET_HELD_OUT_SPOTS, SourceFlowODESampler,
+        load_source_flow_checkpoint, load_source_flow_run,
+        target_spot_partitions as _target_partitions,
+    )
     from .utils import ensure_output_dir, load_json, resolve_device, save_json, sha256_file
 except ImportError:
     from random_re_masking import build_masked_condition
-    from source_flow import SourceFlowODESampler, load_source_flow_checkpoint, load_source_flow_run
+    from source_flow import (
+        TARGET_ALL_SPOTS, TARGET_HELD_OUT_SPOTS, SourceFlowODESampler,
+        load_source_flow_checkpoint, load_source_flow_run,
+        target_spot_partitions as _target_partitions,
+    )
     from utils import ensure_output_dir, load_json, resolve_device, save_json, sha256_file
 
 
@@ -71,7 +79,10 @@ class VelocitySlice:
     squared_velocity_gap_per_gene: float
 
 
-def _calibration_metadata(args: argparse.Namespace, source, test_indices: np.ndarray):
+def _calibration_metadata(
+    args: argparse.Namespace, source, test_indices: np.ndarray,
+    target_spot_protocol: str = TARGET_HELD_OUT_SPOTS,
+):
     root = Path(args.calibration_dir).expanduser()
     metadata = load_json(root / "calibration.json")
     source_info = load_json(Path(args.source_run_dir).expanduser().resolve() / "data_info.json")
@@ -83,21 +94,23 @@ def _calibration_metadata(args: argparse.Namespace, source, test_indices: np.nda
         or metadata.get("sc_sha256") != source_info["sc_sha256"]
         or metadata.get("spatial_sha256") != source_info["spatial_sha256"]
         or metadata.get("preprocessing") != source.checkpoint["preprocessing"]
+        or metadata.get("target_spot_protocol", TARGET_HELD_OUT_SPOTS) != target_spot_protocol
         or metadata.get("target_test_indices") != np.sort(test_indices).tolist()
     ):
-        raise ValueError("Prepared calibration differs from the evaluation dataset, fold or held-out split.")
+        raise ValueError("Prepared calibration differs from the evaluation dataset, fold or ST spot protocol.")
     return root, metadata
 
 
 def _load_prepared_calibration(
-    args: argparse.Namespace, source, test_indices: np.ndarray
+    args: argparse.Namespace, source, test_indices: np.ndarray,
+    target_spot_protocol: str = TARGET_HELD_OUT_SPOTS,
 ) -> CalibrationRankEvaluation:
     try:
         from .prepare_observed_calibration import SharedTranslation
     except ImportError:
         from prepare_observed_calibration import SharedTranslation
 
-    root, metadata = _calibration_metadata(args, source, test_indices)
+    root, metadata = _calibration_metadata(args, source, test_indices, target_spot_protocol)
     observed = np.load(root / "source_observed_test.npy", allow_pickle=False)
     candidates = {item["name"]: SharedTranslation(float(item["delta"])) for item in metadata["candidates"]}
     bandwidth = float(metadata["mmd_bandwidth"])
@@ -279,23 +292,6 @@ def _path_samples(
     return state_array, velocity_array, endpoint_array
 
 
-def _target_partitions(checkpoint: dict, num_spots: int) -> list[np.ndarray]:
-    partitions = []
-    for key in ("train_indices", "validation_indices", "target_transfer_spot_indices"):
-        indices = np.asarray(checkpoint.get(key))
-        if (
-            indices.ndim != 1 or indices.size == 0 or indices.dtype.kind not in "iu"
-            or indices.min() < 0 or indices.max() >= num_spots
-            or np.unique(indices).size != indices.size
-        ):
-            raise ValueError(f"Target checkpoint has invalid ST partition {key!r}.")
-        partitions.append(indices)
-    joined = np.concatenate(partitions)
-    if np.unique(joined).size != joined.size:
-        raise ValueError("Target checkpoint ST training, validation and test spots overlap.")
-    return partitions
-
-
 def _load_target_checkpoint(args: argparse.Namespace, run_dir: Path, device: torch.device):
     return load_source_flow_checkpoint(
         str(run_dir / "checkpoints" / f"fold_{args.fold:02d}.pt"),
@@ -306,12 +302,14 @@ def _load_target_checkpoint(args: argparse.Namespace, run_dir: Path, device: tor
 
 def _paired_run_dirs(args: argparse.Namespace) -> tuple[Path, list[Path]]:
     source_dir = Path(args.source_run_dir).expanduser().resolve()
-    target_runs = args.target_run_dir
+    target_runs = args.target_run_dir or []
     if isinstance(target_runs, (str, Path)):
         target_runs = [target_runs]
     target_dirs = [Path(value).expanduser().resolve() for value in target_runs]
-    if not target_dirs or len(set(target_dirs)) != len(target_dirs):
-        raise ValueError("Provide at least one target run and list each target directory once.")
+    if not target_dirs and not getattr(args, "completion_metrics", False):
+        raise ValueError("Provide at least one target run for path comparison.")
+    if len(set(target_dirs)) != len(target_dirs):
+        raise ValueError("List each target directory once.")
     return source_dir, target_dirs
 
 
@@ -337,12 +335,12 @@ def _load_pairs(args: argparse.Namespace, device: torch.device):
             "Train the missing flow first with source_flow_training.py "
             "(--training-domain source or target). Missing artifacts:\n" + "\n".join(missing)
         )
+    experiments = {}
     for domain, root in sources:
         experiment = load_json(root / "experiment.json")
         if experiment.get("training_domain", "source") != domain:
             raise ValueError(f"Expected a {domain}-trained flow run at {root}.")
-    source_experiment = load_json(source_dir / "experiment.json")
-    source_info = load_json(source_dir / "data_info.json")
+        experiments[root] = experiment
 
     source = load_source_flow_run(
         str(source_dir), fold=args.fold, device=device, sc_path=args.sc_path,
@@ -350,9 +348,14 @@ def _load_pairs(args: argparse.Namespace, device: torch.device):
         require_observed_only_preprocessing=True,
         require_validated_performance=not args.allow_failed_performance,
     )
+    if not target_dirs:
+        yield source, None, None, np.arange(len(source.spot_names)), None, None
+        return
+
+    source_info = load_json(source_dir / "data_info.json")
     spatial_mask = source.observed_mask.numpy()
     source_contract = source.checkpoint.get("flow_matching_contract")
-    notes = source_experiment.get("algorithm_notes", {})
+    notes = experiments[source_dir].get("algorithm_notes", {})
     legacy_cfm = (
         notes.get("source_distribution") == "standard_normal"
         and notes.get("probability_path") == "linear"
@@ -366,6 +369,11 @@ def _load_pairs(args: argparse.Namespace, device: torch.device):
         if source_info["spatial_sha256"] != target_info["spatial_sha256"]:
             raise ValueError("All runs must reference the same ST benchmark and spot order.")
         target_sampler, _, target = _load_target_checkpoint(args, target_dir, device)
+        protocol = experiments[target_dir].get("target_spot_split", {}).get(
+            "protocol", TARGET_HELD_OUT_SPOTS
+        )
+        if target.get("target_spot_protocol", TARGET_HELD_OUT_SPOTS) != protocol:
+            raise ValueError(f"Target checkpoint spot protocol differs from experiment.json: {target_dir}")
         target_contract = target.get("flow_matching_contract")
         compatible_cfm = legacy_cfm if source_contract is None else source_contract == target_contract
         if (
@@ -390,7 +398,7 @@ def _load_pairs(args: argparse.Namespace, device: torch.device):
             not np.array_equal(np.sort(indices), np.sort(reference))
             for indices, reference in zip(partitions, reference_partitions)
         ):
-            raise ValueError("Target runs must share the same ST training, validation and test partitions.")
+            raise ValueError("Target runs must share the same ST training, validation and evaluation spots.")
         yield source, target_sampler, target, reference_partitions[-1], target_dir, seed
         del target_sampler, target, _
 
@@ -954,13 +962,17 @@ def _run_with_baseline(args: argparse.Namespace, device: torch.device) -> None:
     targets = {}
     for source, sampler, target, test_indices, target_dir, seed in _load_pairs(args, device):
         targets[seed] = {"target_run_dir": str(target_dir)}
+        target_spot_protocol = target.get("target_spot_protocol", TARGET_HELD_OUT_SPOTS)
         del sampler, target
-    if reference["test_indices"] != test_indices.tolist():
-        raise ValueError("The ST test split differs from the saved baseline.")
+    if (
+        reference["test_indices"] != test_indices.tolist()
+        or summary.get("target_spot_protocol", TARGET_HELD_OUT_SPOTS) != target_spot_protocol
+    ):
+        raise ValueError("The ST spot protocol differs from the saved baseline.")
 
     output = ensure_output_dir(args.output_dir)
     if args.calibration_dir:
-        evaluation = _load_prepared_calibration(args, source, test_indices)
+        evaluation = _load_prepared_calibration(args, source, test_indices, target_spot_protocol)
         spots, candidate_losses, candidate_mse = _compare_saved_calibrations(
             args, root, source, test_indices, targets, evaluation.candidates,
         )
@@ -973,13 +985,16 @@ def _run_with_baseline(args: argparse.Namespace, device: torch.device) -> None:
             (reference["endpoint_mse"], candidate_mse),
         )
         rank_summary["endpoint_evaluation_draws"] = args.evaluation_samples
+        rank_summary["target_spot_protocol"] = target_spot_protocol
         scores.to_csv(output / "calibration_rank_scores.csv", index=False)
         save_json(rank_summary, output / "calibration_rank_summary.json")
     if args.target_target_control:
         control = _compare_target_seeds(args, source, test_indices, targets, device)
         control.to_csv(output / "target_target_path_comparison.csv", index=False)
         save_json(_target_seed_control_summary(metrics, control), output / "target_target_summary.json")
-    summary.update(baseline_dir=str(root), settings=vars(args))
+    summary.update(
+        baseline_dir=str(root), settings=vars(args), target_spot_protocol=target_spot_protocol
+    )
     save_json(summary, output / "summary.json")
     print(f"Evaluation using the saved baseline at {root} written to {output}.")
 
@@ -1020,7 +1035,11 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
 
     for source, sampler, target, test_indices, _, seed in _load_pairs(args, device):
         if not reports:
-            _, metadata = _calibration_metadata(args, source, test_indices)
+            target_spot_protocol = (
+                target.get("target_spot_protocol", TARGET_HELD_OUT_SPOTS)
+                if target is not None else TARGET_ALL_SPOTS
+            )
+            _, metadata = _calibration_metadata(args, source, test_indices, target_spot_protocol)
             selected_delta = metadata.get("selected_delta")
             if type(selected_delta) not in (int, float) or not np.isfinite(selected_delta):
                 raise ValueError("Prepared calibration must have a finite validation-selected delta.")
@@ -1042,7 +1061,8 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
             paired = calibrated_scores - identity_scores
             paired[["RMSE", "JS"]] *= -1
 
-        record("target_supervised", _completion_predictions(args, source, sampler, spots), target_seed=seed)
+        if sampler is not None:
+            record("target_supervised", _completion_predictions(args, source, sampler, spots), target_seed=seed)
         del sampler, target
 
     table = pd.concat(tables, ignore_index=True)
@@ -1051,6 +1071,7 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
     save_json({
         "settings": vars(args),
         "preprocessing": source.checkpoint["preprocessing"],
+        "target_spot_protocol": target_spot_protocol,
         "selected_delta": selected_delta,
         "test_spots": len(test_indices),
         "evaluated_spots": len(spots),
@@ -1098,14 +1119,18 @@ def run_comparison(
     velocity_by_seed: dict[int, dict[float, VelocitySlice]] = {}
     plotted_spot = None
     for source, target_sampler, target, test_indices, target_dir, seed in _load_pairs(args, device):
+        target_spot_protocol = target.get("target_spot_protocol", TARGET_HELD_OUT_SPOTS)
+        spot_scope = "all ST spots" if target_spot_protocol == TARGET_ALL_SPOTS else "held-out ST spots"
         print(
             f"Flow checkpoints ready for fold {args.fold}, target seed {seed}: "
-            f"{len(test_indices)} held-out ST spots."
+            f"{len(test_indices)} {spot_scope}."
         )
         if not args.check_only:
             if output is None:
                 if getattr(args, "calibration_dir", None) is not None:
-                    rank_evaluation = _load_prepared_calibration(args, source, test_indices)
+                    rank_evaluation = _load_prepared_calibration(
+                        args, source, test_indices, target_spot_protocol
+                    )
                     rank_candidates = rank_evaluation.candidates
                 output = ensure_output_dir(args.output_dir)
             if plot_velocity:
@@ -1166,6 +1191,7 @@ def run_comparison(
             baseline_path_losses, candidate_path_losses, endpoint_losses,
         )
         rank_summary["endpoint_evaluation_draws"] = args.evaluation_samples
+        rank_summary["target_spot_protocol"] = target_spot_protocol
         rank_scores.to_csv(output / "calibration_rank_scores.csv", index=False)
         save_json(rank_summary, output / "calibration_rank_summary.json")
     metrics_path = output / "path_comparison.csv"
@@ -1194,6 +1220,7 @@ def run_comparison(
         "comparison_measure": "empirical_wasserstein_midpoint",
         "calibrated_comparison_measure": "fixed_baseline_midpoint" if calibration is not None else None,
         "preprocessing": source.checkpoint["preprocessing"],
+        "target_spot_protocol": target_spot_protocol,
         "source_augmentation": source.checkpoint.get("augment_source", True),
         "source_validation": source.checkpoint.get("source_performance"),
         "target_validation": (
@@ -1309,8 +1336,10 @@ def main(
         print(f"Dataset correlations saved to {output}.")
         return
 
-    if not args.source_run_dir or not args.target_run_dir:
-        parser.error("Flow evaluation requires --source-run-dir and --target-run-dir.")
+    if not args.source_run_dir:
+        parser.error("Flow evaluation requires --source-run-dir.")
+    if not args.target_run_dir and not args.completion_metrics:
+        parser.error("--target-run-dir is required for path evaluation and checkpoint preflight.")
     if not args.check_only and not args.output_dir:
         parser.error("--output-dir is required for evaluation.")
     if args.completion_metrics and (

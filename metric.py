@@ -141,6 +141,7 @@ def summarize_cross_dataset_correlations(
                 raise ValueError(f"Fold in {path / 'summary.json'} differs from its directory name.")
             test_spots, evaluated_spots = summary.get("test_spots"), summary.get("evaluated_spots")
             protocol = {key: settings[key] for key in comparable_settings if key in settings}
+            protocol["target_spot_protocol"] = summary.get("target_spot_protocol", "random_60_20_20")
             if evaluated_spots is not None and test_spots is not None:
                 protocol["spot_coverage"] = "all_test_spots" if evaluated_spots == test_spots else evaluated_spots
             if "target_seed_count" in summary:

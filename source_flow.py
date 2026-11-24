@@ -21,6 +21,8 @@ import torch.nn.functional as F
 
 GENE_ATTENTION_ARCHITECTURE = "gene_attention_row_separable_v1"
 LEGACY_BATCH_ATTENTION_ARCHITECTURE = "batch_attention_legacy_v1"
+TARGET_HELD_OUT_SPOTS = "random_60_20_20"
+TARGET_ALL_SPOTS = "all_spots"
 _ARCHITECTURE_ALIASES = {
     GENE_ATTENTION_ARCHITECTURE: GENE_ATTENTION_ARCHITECTURE,
     "gene_attention": GENE_ATTENTION_ARCHITECTURE,
@@ -418,6 +420,41 @@ class FlowPerformanceError(ValueError):
     """A checkpoint cannot be used because its recorded performance is invalid."""
 
 
+def target_spot_partitions(
+    checkpoint: Mapping[str, Any], num_spots: int
+) -> list[np.ndarray]:
+    """Validate the saved training, validation and evaluation ST spot indices."""
+    protocol = checkpoint.get("target_spot_protocol", TARGET_HELD_OUT_SPOTS)
+    if protocol not in (TARGET_HELD_OUT_SPOTS, TARGET_ALL_SPOTS):
+        raise ValueError(f"Unknown target spot protocol: {protocol!r}.")
+    all_spots = protocol == TARGET_ALL_SPOTS
+    partitions = []
+    for key in ("train_indices", "validation_indices", "target_transfer_spot_indices"):
+        indices = np.asarray(checkpoint.get(key))
+        allow_empty = all_spots and key == "validation_indices"
+        if (
+            indices.ndim != 1
+            or indices.dtype.kind not in "iu"
+            or (indices.size == 0 and not allow_empty)
+            or np.any((indices < 0) | (indices >= num_spots))
+            or np.unique(indices).size != indices.size
+        ):
+            raise ValueError(f"Target checkpoint has invalid ST partition {key!r}.")
+        partitions.append(indices)
+    train, validation, evaluation = partitions
+    if all_spots:
+        if train.size != num_spots or validation.size or evaluation.size != num_spots:
+            raise ValueError(
+                "All-spots target checkpoints must train and evaluate on every ST spot "
+                "with an empty validation split."
+            )
+    else:
+        joined = np.concatenate(partitions)
+        if np.unique(joined).size != joined.size:
+            raise ValueError("Target checkpoint ST training, validation and test spots overlap.")
+    return partitions
+
+
 def require_flow_performance(
     checkpoint: Mapping[str, Any],
     *,
@@ -501,7 +538,7 @@ def evaluate_flow_imputation(
     baseline_mean: torch.Tensor,
     genes: Sequence[str],
     spot_names: Sequence[str],
-    validation_cfm_loss: float,
+    validation_cfm_loss: Optional[float],
     device: torch.device,
     batch_size: int,
     num_noise_samples: int,
@@ -532,7 +569,9 @@ def evaluate_flow_imputation(
     target_indices = torch.as_tensor(target_gene_indices, dtype=torch.long).cpu()
     if target_indices.ndim != 1 or target_indices.numel() < 1:
         raise ValueError("target_gene_indices must be a non-empty vector.")
-    if not np.isfinite(validation_cfm_loss):
+    if (apply_quality_gate and validation_cfm_loss is None) or (
+        validation_cfm_loss is not None and not np.isfinite(validation_cfm_loss)
+    ):
         raise FlowPerformanceError(
             "Cannot evaluate a source-flow model with a non-finite validation CFM loss."
         )
@@ -770,7 +809,11 @@ def load_source_flow_checkpoint(
             "source_flow_training.py."
         )
 
-    if require_validated_performance:
+    all_target_spots = (
+        training_domain == "target"
+        and checkpoint.get("target_spot_protocol") == TARGET_ALL_SPOTS
+    )
+    if require_validated_performance and not all_target_spots:
         performance_key = (
             "source_performance" if training_domain == "source" else "target_validation_performance"
         )
@@ -952,6 +995,8 @@ __all__ = [
     "LoadedSourceFlowRun",
     "SourceFlowModel",
     "SourceFlowODESampler",
+    "TARGET_ALL_SPOTS",
+    "TARGET_HELD_OUT_SPOTS",
     "build_source_flow_model",
     "conditional_flow_matching_loss",
     "evaluate_flow_imputation",
@@ -962,4 +1007,5 @@ __all__ = [
     "require_flow_performance",
     "source_flow_architecture",
     "source_flow_model_config_from_checkpoint",
+    "target_spot_partitions",
 ]

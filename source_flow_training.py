@@ -16,7 +16,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-from torch.distributed.elastic.multiprocessing.errors import record
+from torch.distributed.elastic.multiprocessing.errors import record as record_distributed_errors
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DistributedSampler
 from tqdm import tqdm
@@ -24,22 +24,28 @@ from tqdm import tqdm
 try:
     from .source_flow import (
         GENE_ATTENTION_ARCHITECTURE,
+        TARGET_ALL_SPOTS,
+        TARGET_HELD_OUT_SPOTS,
         build_source_flow_model,
         conditional_flow_matching_loss,
         evaluate_flow_imputation,
         evaluate_flow_matching_loss,
         freeze_source_flow_model,
         source_flow_model_config_from_checkpoint,
+        target_spot_partitions,
     )
 except ImportError:
     from source_flow import (
         GENE_ATTENTION_ARCHITECTURE,
+        TARGET_ALL_SPOTS,
+        TARGET_HELD_OUT_SPOTS,
         build_source_flow_model,
         conditional_flow_matching_loss,
         evaluate_flow_imputation,
         evaluate_flow_matching_loss,
         freeze_source_flow_model,
         source_flow_model_config_from_checkpoint,
+        target_spot_partitions,
     )
 
 
@@ -319,14 +325,16 @@ def train_one_source_flow_fold(
     rank = dist.get_rank() if distributed else 0
     world_size = dist.get_world_size() if distributed else 1
     primary = rank == 0
-    select_best = bool(early_stopping_patience or checkpoints is not None)
+    select_best = validation_dataloader is not None and bool(
+        early_stopping_patience or checkpoints is not None
+    )
 
     if early_stopping_patience < 0:
         raise ValueError("early_stopping_patience cannot be negative.")
     if early_stopping_min_delta < 0:
         raise ValueError("early_stopping_min_delta cannot be negative.")
-    if select_best and validation_dataloader is None:
-        raise ValueError("Selecting the best epoch requires a validation DataLoader.")
+    if early_stopping_patience and validation_dataloader is None:
+        raise ValueError("Early stopping requires a validation DataLoader.")
 
     amp_dtype = resolve_amp_dtype(device, amp_mode)
     use_amp = amp_dtype is not None
@@ -389,7 +397,8 @@ def train_one_source_flow_fold(
             if primary:
                 # The latest snapshot is authoritative if shutdown occurred
                 # just before updating the public best checkpoint or JSON.
-                checkpoints.save_best(best_model_state, best_epoch, best_validation_loss)
+                if select_best:
+                    checkpoints.save_best(best_model_state, best_epoch, best_validation_loss)
                 print(f"Resumed {checkpoints.latest.name} after epoch {len(history)}.")
             if history_callback is not None:
                 history_callback(history)
@@ -710,7 +719,7 @@ def reevaluate_source_flow_run(
     force_evaluation: bool = False,
     fail_on_performance: bool = True,
 ) -> Path:
-    """Recompute validation and held-out ST metrics for saved flow weights.
+    """Recompute the evaluations defined by the saved run's spot protocol.
 
     The saved model and optimizer states are never trained or modified.  The
     checkpoint file is atomically rewritten only to attach evaluation metadata.
@@ -757,9 +766,15 @@ def reevaluate_source_flow_run(
     if training_domain not in ("source", "target"):
         raise ValueError(f"Unknown training domain in {experiment_path}.")
     target_training = training_domain == "target"
+    target_spot_protocol = experiment.get("target_spot_split", {}).get(
+        "protocol", TARGET_HELD_OUT_SPOTS
+    )
+    all_target_spots = target_training and target_spot_protocol == TARGET_ALL_SPOTS
     validation_domain = f"{training_domain}_validation"
     validation_key = "target_validation_performance" if target_training else "source_performance"
     report_domain = "target_test" if target_training else "target_spatial"
+    if all_target_spots:
+        report_domain = "target_all_spots"
     report_key = "target_test_performance" if target_training else "target_transfer_performance"
     validation_summary = validation_key if target_training else "source_flow_performance"
     if not isinstance(fold_records, list) or not fold_records:
@@ -829,17 +844,28 @@ def reevaluate_source_flow_run(
             raise ValueError(f"Checkpoint source augmentation mismatch: {checkpoint_path}")
         if list(checkpoint.get("genes", [])) != genes:
             raise ValueError(f"Checkpoint gene order mismatch: {checkpoint_path}")
+        if target_training and checkpoint.get(
+            "target_spot_protocol", TARGET_HELD_OUT_SPOTS
+        ) != target_spot_protocol:
+            raise ValueError(f"Checkpoint target spot protocol mismatch: {checkpoint_path}")
+        all_spot_partitions = (
+            target_spot_partitions(checkpoint, adata_spatial.n_obs)
+            if all_target_spots else None
+        )
 
         validation_performance = checkpoint.get(validation_key)
         report_performance = checkpoint.get(report_key)
         if (
             not force_evaluation
-            and _is_validation_performance(validation_performance, validation_domain)
+            and (
+                all_target_spots
+                or _is_validation_performance(validation_performance, validation_domain)
+            )
             and _is_report_only_performance(report_performance, report_domain)
         ):
             skipped_folds.append(fold_number)
             _remove_latest_checkpoint(_latest_checkpoint_path(root, fold_number))
-            if validation_performance.get("passed") is not True:
+            if not all_target_spots and validation_performance.get("passed") is not True:
                 failed_folds.append(fold_number)
             print(
                 f"[evaluation-only] fold {fold_number}: current evaluations "
@@ -871,18 +897,21 @@ def reevaluate_source_flow_run(
             domain_expression = fold_data.train_expression
             domain_condition = fold_data.train_condition
             domain_names = np.asarray(prepared.adata_seq.obs_names)
-        train_indices = _validated_saved_indices(
-            checkpoint.get("train_indices"),
-            name="train_indices",
-            upper_bound=len(domain_expression),
-        )
-        validation_indices = _validated_saved_indices(
-            checkpoint.get("validation_indices"),
-            name="validation_indices",
-            upper_bound=len(domain_expression),
-        )
-        if torch.isin(train_indices, validation_indices).any():
-            raise ValueError("Saved training and validation indices overlap.")
+        if all_spot_partitions is not None:
+            train_indices, validation_indices, _ = map(torch.as_tensor, all_spot_partitions)
+        else:
+            train_indices = _validated_saved_indices(
+                checkpoint.get("train_indices"),
+                name="train_indices",
+                upper_bound=len(domain_expression),
+            )
+            validation_indices = _validated_saved_indices(
+                checkpoint.get("validation_indices"),
+                name="validation_indices",
+                upper_bound=len(domain_expression),
+            )
+            if torch.isin(train_indices, validation_indices).any():
+                raise ValueError("Saved training and validation indices overlap.")
 
         checkpoint_settings = checkpoint.get("training_settings")
         if not isinstance(checkpoint_settings, Mapping):
@@ -904,7 +933,7 @@ def reevaluate_source_flow_run(
         train_expression = domain_expression[train_indices.numpy()]
         validation_expression = domain_expression[validation_indices.numpy()]
         validation_condition = domain_condition[validation_indices.numpy()]
-        validation_dataloader = get_data_loader(
+        validation_dataloader = None if all_target_spots else get_data_loader(
             validation_expression,
             validation_condition,
             batch_size=validation_batch_size,
@@ -917,14 +946,14 @@ def reevaluate_source_flow_run(
         model.load_state_dict(checkpoint["model_state_dict"], strict=True)
         checkpoint["model_config"] = resolved_model_config
         freeze_source_flow_model(model)
-        validation_cfm_loss = evaluate_flow_matching_loss(
+        validation_cfm_loss = None if all_target_spots else evaluate_flow_matching_loss(
             model,
             validation_dataloader,
             device=resolved_device,
             seed=model_seed + 10_000 + fold_number,
         )
         print(f"[evaluation-only] fold {fold_number}: evaluating saved weights.")
-        validation_performance = evaluate_flow_imputation(
+        validation_performance = None if all_target_spots else evaluate_flow_imputation(
             model,
             torch.as_tensor(validation_expression),
             torch.as_tensor(validation_condition),
@@ -971,7 +1000,7 @@ def reevaluate_source_flow_run(
                 name="target_transfer_spot_indices",
                 upper_bound=len(fold_data.spatial_expression),
             )
-        if target_training and torch.isin(
+        if target_training and not all_target_spots and torch.isin(
             target_transfer_indices, torch.cat((train_indices, validation_indices))
         ).any():
             raise ValueError("Saved target test indices overlap training or validation.")
@@ -1010,7 +1039,10 @@ def reevaluate_source_flow_run(
                 "used_for_checkpoint_filtering": False,
                 "used_for_model_selection": False,
                 "used_as_adaptation_signal": False,
-                "missing_gene_truth_usage": "offline_evaluation_only",
+                "missing_gene_truth_usage": (
+                    "supervised_training_and_offline_evaluation"
+                    if all_target_spots else "offline_evaluation_only"
+                ),
                 "evaluation_only_revalidation": True,
             },
             apply_quality_gate=False,
@@ -1034,7 +1066,9 @@ def reevaluate_source_flow_run(
         checkpoint["evaluation_only_revalidation"] = {
             "weights_retrained": False,
             "optimizer_steps": 0,
-            f"{training_domain}_split": "saved_train_validation_indices",
+            f"{training_domain}_split": (
+                TARGET_ALL_SPOTS if all_target_spots else "saved_train_validation_indices"
+            ),
             "legacy_target_performance_preserved": (
                 "legacy_target_filter_performance" in checkpoint
             ),
@@ -1042,7 +1076,7 @@ def reevaluate_source_flow_run(
         _atomic_torch_save(checkpoint, checkpoint_path)
         _remove_latest_checkpoint(_latest_checkpoint_path(root, fold_number))
         processed_folds.append(fold_number)
-        if validation_performance.get("passed") is not True:
+        if validation_performance is not None and validation_performance.get("passed") is not True:
             failed_folds.append(fold_number)
 
     all_validation_performance: dict[str, dict[str, object]] = {}
@@ -1063,15 +1097,17 @@ def reevaluate_source_flow_run(
             all_validation_performance[f"fold_{fold_number:02d}"] = dict(
                 validation_performance
             )
-        else:
+        elif not all_target_spots:
             remaining_unvalidated_folds.append(fold_number)
         if _is_report_only_performance(report_performance, report_domain):
             all_report_performance[f"fold_{fold_number:02d}"] = dict(report_performance)
+        elif all_target_spots:
+            remaining_unvalidated_folds.append(fold_number)
 
     save_json(all_validation_performance, root / f"{validation_summary}.json")
     save_json(all_report_performance, root / f"{report_key}.json")
     algorithm_notes = experiment.setdefault("algorithm_notes", {})
-    algorithm_notes["checkpoint_filtering_domain"] = validation_domain
+    algorithm_notes["checkpoint_filtering_domain"] = None if all_target_spots else validation_domain
     algorithm_notes[f"{report_key.removesuffix('_performance')}_evaluation"] = "report_only"
     algorithm_notes["evaluation_only_revalidation_supported"] = True
     save_json(experiment, experiment_path)
@@ -1111,6 +1147,7 @@ def train_source_flow_experiment(
     allow_existing: bool = False,
     resume: bool = False,
     checkpoint_every: int = 1,
+    all_target_spots: bool = False,
 ) -> Path:
     """Train one or all folds in the configured source or target domain."""
 
@@ -1160,11 +1197,20 @@ def train_source_flow_experiment(
     configuration.validate()
     training_domain = configuration.training_domain
     target_training = training_domain == "target"
+    if all_target_spots:
+        if not target_training:
+            raise ValueError("--all-target-spots requires --training-domain target.")
+        if max_train_samples is not None or configuration.early_stopping_patience:
+            raise ValueError("--all-target-spots requires full training rows and a fixed epoch count.")
+    target_spot_protocol = TARGET_ALL_SPOTS if all_target_spots else TARGET_HELD_OUT_SPOTS
     validation_domain = f"{training_domain}_validation"
     validation_key = "target_validation_performance" if target_training else "source_performance"
     report_domain = "target_test" if target_training else "target_spatial"
+    if all_target_spots:
+        report_domain = "target_all_spots"
     report_key = "target_test_performance" if target_training else "target_transfer_performance"
     validation_summary = validation_key if target_training else "source_flow_performance"
+    checkpoint_selection = "last_epoch" if all_target_spots else f"best_{training_domain}_validation_loss"
     resolved_device = resolve_device(device)
     distributed = (
         dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
@@ -1195,7 +1241,7 @@ def train_source_flow_experiment(
         "loss_finite_check": True,
         "gradient_finite_check": True,
         "parameter_finite_check": True,
-        "validation_finite_check": True,
+        "validation_finite_check": not all_target_spots,
     }
     if distributed:
         # All workers must apply the same precision and loss scaling before DDP
@@ -1310,15 +1356,15 @@ def train_source_flow_experiment(
             ),
             "condition": f"existing_fold_masked_{training_domain}_expression",
             "spatial_targets_used_for_training": target_training,
-            "checkpoint_filtering_domain": validation_domain,
+            "checkpoint_filtering_domain": None if all_target_spots else validation_domain,
             f"{report_key.removesuffix('_performance')}_evaluation": "report_only",
             "numerical_training_contract": numerical_contract,
-            "checkpoint_selection": f"best_{training_domain}_validation_loss",
+            "checkpoint_selection": checkpoint_selection,
         },
     }
     if target_training:
         experiment["target_spot_split"] = {
-            "protocol": "random_60_20_20",
+            "protocol": target_spot_protocol,
             "seed": configuration.split_seed,
             "shared_across_gene_folds": True,
         }
@@ -1347,6 +1393,12 @@ def train_source_flow_experiment(
             and existing_experiment.get("method") == "source_flow"
             and existing_experiment.get("preprocessing") == GENE_LOCAL_PREPROCESSING
             and existing_experiment.get("training_domain", "source") == training_domain
+            and (
+                not target_training
+                or existing_experiment.get("target_spot_split", {}).get(
+                    "protocol", TARGET_HELD_OUT_SPOTS
+                ) == target_spot_protocol
+            )
             and saved_augmentation == configuration.augment_source
             and isinstance(saved_settings, Mapping)
             and {
@@ -1420,9 +1472,13 @@ def train_source_flow_experiment(
             domain_expression = fold_data.spatial_expression
             domain_condition = fold_data.spatial_condition
             domain_names = np.asarray(prepared.adata_spatial.obs_names)
-            train_indices, validation_indices, target_transfer_indices = split_target_spots(
-                len(domain_expression), seed=configuration.split_seed
-            )
+            if all_target_spots:
+                train_indices = target_transfer_indices = torch.arange(len(domain_expression))
+                validation_indices = torch.empty(0, dtype=torch.long)
+            else:
+                train_indices, validation_indices, target_transfer_indices = split_target_spots(
+                    len(domain_expression), seed=configuration.split_seed
+                )
         else:
             domain_expression = fold_data.train_expression
             domain_condition = fold_data.train_condition
@@ -1460,7 +1516,7 @@ def train_source_flow_experiment(
             num_workers=configuration.num_workers,
             distributed=distributed,
         )
-        validation_dataloader = get_data_loader(
+        validation_dataloader = None if all_target_spots else get_data_loader(
             validation_expression,
             validation_condition,
             batch_size=configuration.validation_batch_size,
@@ -1501,8 +1557,10 @@ def train_source_flow_experiment(
             "train_indices": train_indices,
             "validation_indices": validation_indices,
             "target_transfer_spot_indices": target_transfer_indices,
-            "checkpoint_selection": f"best_{training_domain}_validation_loss",
+            "checkpoint_selection": checkpoint_selection,
         }
+        if all_target_spots:
+            checkpoint_metadata["target_spot_protocol"] = target_spot_protocol
 
         def persist_fold_history(
             records: Sequence[Mapping[str, float]],
@@ -1557,14 +1615,14 @@ def train_source_flow_experiment(
             "optimizer_state_reset_after_best_restore": selected_epoch != stopped_epoch,
             "training_status": "evaluation_pending",
             "epoch": selected_epoch,
-            "validation_cfm_loss": selected_record["validation_flow_matching_loss"],
+            "validation_cfm_loss": selected_record.get("validation_flow_matching_loss"),
             "training_stopped_epoch": stopped_epoch,
         }
         # Persist finite trained weights before ODE/metric evaluation.  If an
         # evaluation process fails, --evaluation-only can finish this fold
         # without repeating training.
         _atomic_torch_save(checkpoint, checkpoint_path)
-        validation_performance = evaluate_flow_imputation(
+        validation_performance = None if all_target_spots else evaluate_flow_imputation(
             model,
             torch.as_tensor(validation_expression),
             torch.as_tensor(validation_condition),
@@ -1572,7 +1630,7 @@ def train_source_flow_experiment(
             baseline_mean=torch.as_tensor(train_expression.mean(axis=0)),
             genes=prepared.genes.tolist(),
             spot_names=domain_names[validation_indices.numpy()].tolist(),
-            validation_cfm_loss=selected_record["validation_flow_matching_loss"],
+            validation_cfm_loss=checkpoint["validation_cfm_loss"],
             device=resolved_device,
             batch_size=configuration.validation_batch_size,
             num_noise_samples=configuration.validation_num_noise_samples,
@@ -1608,7 +1666,7 @@ def train_source_flow_experiment(
             spot_names=np.asarray(prepared.adata_spatial.obs_names)[
                 target_transfer_indices.numpy()
             ].tolist(),
-            validation_cfm_loss=selected_record["validation_flow_matching_loss"],
+            validation_cfm_loss=checkpoint["validation_cfm_loss"],
             device=resolved_device,
             batch_size=configuration.validation_batch_size,
             num_noise_samples=configuration.validation_num_noise_samples,
@@ -1631,7 +1689,10 @@ def train_source_flow_experiment(
                 "used_for_checkpoint_filtering": False,
                 "used_for_model_selection": False,
                 "used_as_adaptation_signal": False,
-                "missing_gene_truth_usage": "offline_evaluation_only",
+                "missing_gene_truth_usage": (
+                    "supervised_training_and_offline_evaluation"
+                    if all_target_spots else "offline_evaluation_only"
+                ),
             },
             apply_quality_gate=False,
         ).metrics
@@ -1664,7 +1725,10 @@ def train_source_flow_experiment(
                     records = frame.to_dict(orient="records")
                     if all(
                         np.isfinite(float(record["flow_matching_loss"]))
-                        and np.isfinite(float(record["validation_flow_matching_loss"]))
+                        and (
+                            all_target_spots
+                            or np.isfinite(float(record["validation_flow_matching_loss"]))
+                        )
                         for record in records
                     ):
                         history_by_fold[int(fold_number)] = records
@@ -1689,7 +1753,7 @@ def train_source_flow_experiment(
                         record["fold"],
                         record["epoch"],
                         record["flow_matching_loss"],
-                        record["validation_flow_matching_loss"],
+                        record.get("validation_flow_matching_loss", np.nan),
                         record["selected_checkpoint"],
                     ]
                     for record in all_history
@@ -1817,6 +1881,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--max-train-samples", type=int, default=None)
     parser.add_argument(
+        "--all-target-spots", action="store_true",
+        help="Train a supervised target reference on all ST spots and save the last epoch.",
+    )
+    parser.add_argument(
         "--validation-fraction",
         type=float,
         default=0.2,
@@ -1879,7 +1947,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-@record
+@record_distributed_errors
 def main(argv: Optional[Sequence[str]] = None) -> None:
     args = _build_parser().parse_args(argv)
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
@@ -1979,6 +2047,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             allow_existing=args.allow_existing,
             resume=args.resume,
             checkpoint_every=args.checkpoint_every,
+            all_target_spots=args.all_target_spots,
         )
     if not distributed or dist.get_rank() == 0:
         print(output)

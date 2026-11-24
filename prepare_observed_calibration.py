@@ -57,27 +57,33 @@ def _fit_delta(source: np.ndarray, target: np.ndarray, bandwidth: float) -> floa
 def prepare(args: argparse.Namespace) -> Path:
     try:
         from .Dataloader import GENE_LOCAL_PREPROCESSING, read_h5ad, scale_gene_local
-        from .flow_path_comparison import _target_partitions
+        from .source_flow import TARGET_ALL_SPOTS, TARGET_HELD_OUT_SPOTS, target_spot_partitions
     except ImportError:
         from Dataloader import GENE_LOCAL_PREPROCESSING, read_h5ad, scale_gene_local
-        from flow_path_comparison import _target_partitions
+        from source_flow import TARGET_ALL_SPOTS, TARGET_HELD_OUT_SPOTS, target_spot_partitions
 
     source_run = Path(args.source_run_dir).expanduser()
-    target_run = Path(args.target_run_dir).expanduser()
+    target_run = Path(args.target_run_dir).expanduser() if args.target_run_dir else None
     source_info = load_json(source_run / "data_info.json")
-    target_info = load_json(target_run / "data_info.json")
     hashes = {key: source_info[key] for key in ("sc_sha256", "spatial_sha256")}
-    if target_info["spatial_sha256"] != hashes["spatial_sha256"]:
-        raise ValueError("Source and target runs must share the ST dataset.")
+    if target_run is not None:
+        target_info = load_json(target_run / "data_info.json")
+        if target_info["spatial_sha256"] != hashes["spatial_sha256"]:
+            raise ValueError("Source and target runs must share the ST dataset.")
 
     checkpoint_name = f"checkpoints/fold_{args.fold:02d}.pt"
     source = torch.load(source_run / checkpoint_name, map_location="cpu", weights_only=False)
-    target = torch.load(target_run / checkpoint_name, map_location="cpu", weights_only=False)
+    target = (
+        torch.load(target_run / checkpoint_name, map_location="cpu", weights_only=False)
+        if target_run is not None else None
+    )
     genes = tuple(source["genes"])
     mask = np.asarray(source["mask"], dtype=bool)
     if tuple(source_info["genes"]) != genes or mask.shape != (len(genes),) or not mask.any() or mask.all():
         raise ValueError("The source checkpoint must contain the expected genes and a partial mask.")
     for domain, checkpoint in (("source", source), ("target", target)):
+        if checkpoint is None:
+            continue
         if (
             checkpoint.get("method") != "source_flow"
             or checkpoint.get("training_domain", "source") != domain
@@ -88,7 +94,7 @@ def prepare(args: argparse.Namespace) -> Path:
             or not np.array_equal(checkpoint["mask"], mask)
         ):
             raise ValueError(f"Incompatible {domain} checkpoint for observed calibration.")
-    del source
+    del source, checkpoint
 
     sc_path = Path(args.sc_path or source_info["sc_h5ad"]).expanduser()
     spatial_path = Path(args.spatial_path or source_info["spatial_h5ad"]).expanduser()
@@ -98,8 +104,15 @@ def prepare(args: argparse.Namespace) -> Path:
     st = read_h5ad(spatial_path)
     if tuple(sc.var_names) != genes or tuple(st.var_names) != genes:
         raise ValueError("H5AD gene order differs from the checkpoint.")
-    target_train, target_validation, target_test = _target_partitions(target, st.n_obs)
-    del target, checkpoint
+    if target is None:
+        target_spot_protocol = TARGET_ALL_SPOTS
+        target_train = target_test = np.arange(st.n_obs)
+        target_validation = None
+    else:
+        target_spot_protocol = target.get("target_spot_protocol", TARGET_HELD_OUT_SPOTS)
+        target_train, target_validation, target_test = target_spot_partitions(target, st.n_obs)
+    del target
+    all_target_spots = target_spot_protocol == TARGET_ALL_SPOTS
 
     rng = np.random.default_rng(args.seed)
     if sc.n_obs < 5:
@@ -122,10 +135,13 @@ def prepare(args: argparse.Namespace) -> Path:
         return np.asarray(values, dtype=np.float64) * 2 - 1
 
     source_fit = observed(sc, subset(source_train))
-    target_fit = observed(st, subset(target_train))
+    target_fit = observed(st, target_train if all_target_spots else subset(target_train))
     source_val = observed(sc, subset(source_validation))
-    target_val = observed(st, subset(target_validation))
-    distances = pdist(np.concatenate((source_fit, target_fit)))
+    target_val = target_fit if all_target_spots else observed(st, subset(target_validation))
+    bandwidth_target = target_fit
+    if all_target_spots and len(target_fit) > args.max_fit_rows:
+        bandwidth_target = target_fit[subset(np.arange(len(target_fit)))]
+    distances = pdist(np.concatenate((source_fit, bandwidth_target)))
     positive = distances[distances > 0]
     if not len(positive):
         raise ValueError("Training observations have no positive pairwise distance for RBF bandwidth.")
@@ -135,7 +151,7 @@ def prepare(args: argparse.Namespace) -> Path:
     def validation_mmd(delta: float) -> float:
         return fixed_rbf_mmd_squared(source_val + delta, target_val, bandwidth=bandwidth)
 
-    # Select on observed validation data, then freeze the perturbation grid.
+    # Full-spot calibration uses the same ST observations for fitting and selection.
     offsets = (-0.10, -0.05, 0.0, 0.05, 0.10)
     selected = min((0.0, *(train_delta + offset for offset in offsets)), key=validation_mmd)
     candidates = []
@@ -163,6 +179,7 @@ def prepare(args: argparse.Namespace) -> Path:
         **hashes,
         "source_test_indices": np.sort(source_test).tolist(),
         "target_test_indices": np.sort(target_test).tolist(),
+        "target_spot_protocol": target_spot_protocol,
         "seed": args.seed,
         "max_fit_rows": args.max_fit_rows,
         "mmd_bandwidth": bandwidth,
@@ -177,12 +194,18 @@ def prepare(args: argparse.Namespace) -> Path:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-run-dir", required=True)
-    parser.add_argument("--target-run-dir", required=True, help="One ST reference run with the shared split.")
+    parser.add_argument(
+        "--target-run-dir",
+        help="Use the ST reference's spot protocol. Omit to calibrate on all ST spots.",
+    )
     parser.add_argument("--fold", type=int, default=1)
     parser.add_argument("--sc-path")
     parser.add_argument("--spatial-path")
     parser.add_argument("--output-dir", required=True)
-    parser.add_argument("--max-fit-rows", type=int, default=512, help="Per-domain cap for fit and validation.")
+    parser.add_argument(
+        "--max-fit-rows", type=int, default=512,
+        help="Cap scRNA and held-out ST fit rows and the per-domain bandwidth sample.",
+    )
     parser.add_argument("--seed", type=int, default=1212)
     args = parser.parse_args(argv)
     if args.fold < 1 or args.max_fit_rows < 2 or args.seed < 0:
