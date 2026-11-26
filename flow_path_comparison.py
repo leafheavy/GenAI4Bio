@@ -521,10 +521,15 @@ def _endpoint_mse(samples: np.ndarray, truth: np.ndarray, fit_samples: int) -> f
     return float(np.mean((prediction - truth) ** 2))
 
 
-def _completion_predictions(args, source, sampler, spots, calibration=None) -> np.ndarray:
+def _completion_predictions(
+    args, source, sampler, spots, calibration=None, *, progress_label: str = "Completion",
+) -> np.ndarray:
     missing = source.missing_mask.to(source.target_expression.device)
     predictions = []
-    for _, condition, noise in _spot_inputs(args, source, spots):
+    for _, condition, noise in tqdm(
+        _spot_inputs(args, source, spots), total=len(spots),
+        desc=progress_label, unit="spot", dynamic_ncols=True,
+    ):
         # Replay the same draws scored by the path experiment, skipping the fit draws.
         _, _, endpoints = _path_samples(
             sampler, condition, missing, noise[args.fit_samples:], (), args.batch_size,
@@ -1056,11 +1061,14 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
             expression = source.target_expression[spots.tolist()][:, missing].cpu().numpy()
             truth = np.clip((expression + 1.0) / 2.0, 0.0, 1.0)
 
-            identity = _completion_predictions(args, source, source.sampler, spots)
+            identity = _completion_predictions(
+                args, source, source.sampler, spots, progress_label=f"Fold {args.fold}, source_identity",
+            )
             calibrated = identity
             if selected_delta != 0:
                 calibrated = _completion_predictions(
-                    args, source, source.sampler, spots, SharedTranslation(selected_delta)
+                    args, source, source.sampler, spots, SharedTranslation(selected_delta),
+                    progress_label=f"Fold {args.fold}, source_mmd",
                 )
             identity_scores = record("source_identity", identity)
             calibrated_scores = record("source_mmd", calibrated)
@@ -1068,7 +1076,10 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
             paired[["RMSE", "JS"]] *= -1
 
         if sampler is not None:
-            record("target_supervised", _completion_predictions(args, source, sampler, spots), target_seed=seed)
+            prediction = _completion_predictions(
+                args, source, sampler, spots, progress_label=f"Fold {args.fold}, target_supervised seed {seed}",
+            )
+            record("target_supervised", prediction, target_seed=seed)
         del sampler, target
 
     table = pd.concat(tables, ignore_index=True)
