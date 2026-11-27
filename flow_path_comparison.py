@@ -552,6 +552,7 @@ def _compare_seed(
     velocity_slices: dict[float, VelocitySlice] | None = None,
     reference_sampler: SourceFlowODESampler | None = None,
     baseline_reference_path: Path | None = None,
+    progress_label: str | None = None,
 ) -> tuple[list[dict[str, object]], dict[str, float], tuple[float, dict[str, float]] | None]:
     if reference_sampler is None:
         reference_sampler = source.sampler
@@ -567,8 +568,10 @@ def _compare_seed(
             baseline_reference_path, mode="w+", dtype=_baseline_reference_dtype(args, dimensions),
             shape=(len(spots), len(times)),
         )
+    if baseline_reference_path is not None or progress_label is not None:
         spot_inputs = tqdm(
-            spot_inputs, total=len(spots), desc=f"Fold {args.fold}, target seed {target_seed}",
+            spot_inputs, total=len(spots),
+            desc=progress_label or f"Fold {args.fold}, target seed {target_seed}",
             unit="spot", dynamic_ncols=True,
         )
     plot_spot = None
@@ -665,6 +668,7 @@ def _compare_target_seeds(args, source, test_indices, targets, device) -> pd.Dat
             pair_rows, _, _ = _compare_seed(
                 args, source, right_sampler, test_indices, right, None, {}, False,
                 reference_sampler=left_sampler,
+                progress_label=f"Fold {args.fold}, target seeds {left} vs {right}",
             )
             for row in pair_rows:
                 row["target_seed_left"] = left
