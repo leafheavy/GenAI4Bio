@@ -943,7 +943,11 @@ def _compare_saved_calibrations(args, root, source, test_indices, targets, candi
 
     candidate_losses = {seed: dict.fromkeys(candidates, 0.0) for seed in targets}
     candidate_mse = dict.fromkeys(candidates, 0.0)
-    for spot_number, (spot, condition, noise) in enumerate(_spot_inputs(args, source, spots)):
+    spot_inputs = tqdm(
+        _spot_inputs(args, source, spots), total=len(spots),
+        desc=f"Fold {args.fold}, calibration ranking", unit="spot", dynamic_ncols=True,
+    )
+    for spot_number, (spot, condition, noise) in enumerate(spot_inputs):
         truth = source.target_expression[spot, missing].cpu().numpy()
         truth = np.clip((truth + 1.0) / 2.0, 0.0, 1.0)
         samples = {
