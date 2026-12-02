@@ -30,6 +30,18 @@ class MetricResult:
     clustering: pd.DataFrame | None = None
 
 
+def rbf_kernel_mean(left: np.ndarray, right: np.ndarray, *, bandwidth: float) -> float:
+    """Average the Gaussian kernel over all pairs using bounded-memory blocks."""
+    total = 0.0
+    block_size = 512
+    for start in range(0, len(left), block_size):
+        for end in range(0, len(right), block_size):
+            distances = cdist(left[start:start + block_size], right[end:end + block_size])
+            with np.errstate(over="ignore"):
+                total += float(np.exp(-0.5 * (distances / bandwidth) ** 2).sum())
+    return total / (len(left) * len(right))
+
+
 def fixed_rbf_mmd_squared(
     source: np.ndarray, target: np.ndarray, *, bandwidth: float
 ) -> float:
@@ -48,18 +60,11 @@ def fixed_rbf_mmd_squared(
     if not np.isfinite(bandwidth) or bandwidth <= 0:
         raise ValueError("MMD bandwidth must be positive and finite.")
 
-    def kernel_mean(left: np.ndarray, right: np.ndarray) -> float:
-        total = 0.0
-        # Kernel blocks bound memory while keeping every pair in the V-statistic.
-        block_size = 512
-        for start in range(0, len(left), block_size):
-            for end in range(0, len(right), block_size):
-                distances = cdist(left[start:start + block_size], right[end:end + block_size])
-                with np.errstate(over="ignore"):
-                    total += float(np.exp(-0.5 * (distances / bandwidth) ** 2).sum())
-        return total / (len(left) * len(right))
-
-    squared = kernel_mean(source, source) + kernel_mean(target, target) - 2 * kernel_mean(source, target)
+    squared = (
+        rbf_kernel_mean(source, source, bandwidth=bandwidth)
+        + rbf_kernel_mean(target, target, bandwidth=bandwidth)
+        - 2 * rbf_kernel_mean(source, target, bandwidth=bandwidth)
+    )
     return max(0.0, squared)  # Roundoff can make an exact zero slightly negative.
 
 

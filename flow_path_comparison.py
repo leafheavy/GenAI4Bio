@@ -6,7 +6,7 @@ import argparse
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Protocol, Sequence
+from typing import Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -17,6 +17,9 @@ from scipy.spatial.distance import cdist
 from tqdm import tqdm
 
 try:
+    from .calibration_method import (
+        CALIBRATION_METHODS, CalibrationAdapter, ObservedCalibrationAdapter, prepared_calibration_method,
+    )
     from .random_re_masking import build_masked_condition
     from .source_flow import (
         TARGET_ALL_SPOTS, TARGET_HELD_OUT_SPOTS, SourceFlowODESampler,
@@ -25,6 +28,9 @@ try:
     )
     from .utils import ensure_output_dir, load_json, resolve_device, save_json, sha256_file
 except ImportError:
+    from calibration_method import (
+        CALIBRATION_METHODS, CalibrationAdapter, ObservedCalibrationAdapter, prepared_calibration_method,
+    )
     from random_re_masking import build_masked_condition
     from source_flow import (
         TARGET_ALL_SPOTS, TARGET_HELD_OUT_SPOTS, SourceFlowODESampler,
@@ -41,27 +47,6 @@ BASELINE_SETTINGS = (
 )
 
 
-class CalibrationAdapter(Protocol):
-    """Supply inverse condition and state/tangent maps for a fitted calibration.
-
-    Conditions contain only observed genes. The forward map receives batches
-    of full source fibre states and their tangents, with zero observed velocity.
-    It returns full target states and the differential applied to the tangents.
-    """
-
-    def inverse_condition(self, target_observed: torch.Tensor) -> torch.Tensor: ...
-
-    def push_forward(
-        self, source_state: torch.Tensor, source_velocity: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]: ...
-
-
-class ObservedCalibrationAdapter(CalibrationAdapter, Protocol):
-    """A fitted calibration that can also transform batches of observed source rows."""
-
-    def forward_condition(self, source_observed: torch.Tensor) -> torch.Tensor: ...
-
-
 @dataclass(frozen=True)
 class CalibrationRankEvaluation:
     """Compare fixed calibrations using the same held-out source observations."""
@@ -69,6 +54,7 @@ class CalibrationRankEvaluation:
     candidates: Mapping[str, ObservedCalibrationAdapter]
     source_observed: np.ndarray | torch.Tensor
     mmd_bandwidth: float
+    calibration_method: str | None = None
 
 
 @dataclass(frozen=True)
@@ -86,11 +72,11 @@ def _calibration_metadata(
 ):
     root = Path(args.calibration_dir).expanduser()
     metadata = load_json(root / "calibration.json")
+    method_name, method = prepared_calibration_method(metadata, getattr(args, "calibration_method", None))
     source_info = load_json(Path(args.source_run_dir).expanduser().resolve() / "data_info.json")
     observed_genes = [gene for gene, keep in zip(source.genes, source.observed_mask) if keep]
     if (
-        metadata.get("method") != "shared_translation_v1"
-        or metadata.get("fold") != args.fold
+        metadata.get("fold") != args.fold
         or metadata.get("observed_genes") != observed_genes
         or metadata.get("sc_sha256") != source_info["sc_sha256"]
         or metadata.get("spatial_sha256") != source_info["spatial_sha256"]
@@ -99,24 +85,19 @@ def _calibration_metadata(
         or metadata.get("target_test_indices") != np.sort(test_indices).tolist()
     ):
         raise ValueError("Prepared calibration differs from the evaluation dataset, fold or ST spot protocol.")
-    return root, metadata
+    return root, metadata, method_name, method
 
 
 def _load_prepared_calibration(
     args: argparse.Namespace, source, test_indices: np.ndarray,
     target_spot_protocol: str = TARGET_HELD_OUT_SPOTS,
 ) -> CalibrationRankEvaluation:
-    try:
-        from .prepare_observed_calibration import SharedTranslation
-    except ImportError:
-        from prepare_observed_calibration import SharedTranslation
-
-    root, metadata = _calibration_metadata(args, source, test_indices, target_spot_protocol)
+    root, metadata, method_name, method = _calibration_metadata(args, source, test_indices, target_spot_protocol)
     observed = np.load(root / "source_observed_test.npy", allow_pickle=False)
-    candidates = {item["name"]: SharedTranslation(float(item["delta"])) for item in metadata["candidates"]}
+    candidates = {item["name"]: method.read_candidate(item) for item in metadata["candidates"]}
     bandwidth = float(metadata["mmd_bandwidth"])
     if (
-        not candidates or not all(np.isfinite(adapter.delta) for adapter in candidates.values())
+        not candidates
         or not np.isfinite(bandwidth) or bandwidth <= 0
         or observed.shape != (len(metadata["source_test_indices"]), len(metadata["observed_genes"]))
         or not np.isfinite(observed).all()
@@ -126,6 +107,7 @@ def _load_prepared_calibration(
         candidates=candidates,
         source_observed=observed,
         mmd_bandwidth=bandwidth,
+        calibration_method=method_name,
     )
 
 
@@ -886,6 +868,7 @@ def _calibration_rank_scores(
     table = pd.DataFrame(rows)
     return table, {
         **calibration_rank_correlations(table),
+        "calibration_method": evaluation.calibration_method,
         "delta_convention": "baseline_minus_candidate",
         "mmd_bandwidth": evaluation.mmd_bandwidth,
         "heldout_source_observations": len(source_observed),
@@ -1032,10 +1015,8 @@ def _summarize_gene_metrics(scores: pd.DataFrame) -> dict:
 def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> None:
     try:
         from .metric import gene_metrics
-        from .prepare_observed_calibration import SharedTranslation
     except ImportError:
         from metric import gene_metrics
-        from prepare_observed_calibration import SharedTranslation
 
     reports = []
     tables = []
@@ -1058,10 +1039,10 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
                 target.get("target_spot_protocol", TARGET_HELD_OUT_SPOTS)
                 if target is not None else TARGET_ALL_SPOTS
             )
-            _, metadata = _calibration_metadata(args, source, test_indices, target_spot_protocol)
-            selected_delta = metadata.get("selected_delta")
-            if type(selected_delta) not in (int, float) or not np.isfinite(selected_delta):
-                raise ValueError("Prepared calibration must have a finite validation-selected delta.")
+            _, metadata, method_name, method = _calibration_metadata(
+                args, source, test_indices, target_spot_protocol,
+            )
+            selected_calibration, selected_parameters = method.read_selected(metadata)
             output = ensure_output_dir(args.output_dir)
             spots = _evaluation_spots(args, test_indices, np.random.default_rng(args.seed))
             genes = [gene for gene, keep in zip(source.genes, source.missing_mask) if keep]
@@ -1073,9 +1054,9 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
                 args, source, source.sampler, spots, progress_label=f"Fold {args.fold}, source_identity",
             )
             calibrated = identity
-            if selected_delta != 0:
+            if selected_calibration is not None:
                 calibrated = _completion_predictions(
-                    args, source, source.sampler, spots, SharedTranslation(selected_delta),
+                    args, source, source.sampler, spots, selected_calibration,
                     progress_label=f"Fold {args.fold}, source_mmd",
                 )
             identity_scores = record("source_identity", identity)
@@ -1097,7 +1078,8 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
         "settings": vars(args),
         "preprocessing": source.checkpoint["preprocessing"],
         "target_spot_protocol": target_spot_protocol,
-        "selected_delta": selected_delta,
+        "calibration_method": method_name,
+        **selected_parameters,
         "test_spots": len(test_indices),
         "evaluated_spots": len(spots),
         "evaluated_spot_indices": spots.tolist(),
@@ -1294,6 +1276,10 @@ def main(
     parser.add_argument("--output-dir")
     parser.add_argument("--calibration-dir", help="Evaluate frozen candidates from prepare_observed_calibration.py.")
     parser.add_argument(
+        "--calibration_method", "--calibration-method", choices=CALIBRATION_METHODS,
+        help="Require this calibration method. Defaults to the method in calibration.json.",
+    )
+    parser.add_argument(
         "--completion-metrics", action="store_true",
         help="Score held-out genes for the identity source, validation-selected calibration, and each target flow.",
     )
@@ -1336,6 +1322,8 @@ def main(
     parser.add_argument("--seed", type=int, default=1202)
     parser.add_argument("--allow-failed-performance", action="store_true", help="Allow diagnostic use of completed checkpoints below their validation thresholds.")
     args = parser.parse_args(argv)
+    if args.calibration_method and not args.calibration_dir:
+        parser.error("--calibration_method requires --calibration-dir.")
     if args.max_spots is None:
         args.max_spots = 0 if args.completion_metrics else 16
     if args.statistic_correlation_dataset:

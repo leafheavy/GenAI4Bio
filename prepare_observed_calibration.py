@@ -1,57 +1,26 @@
-"""Fit and freeze shared-translation candidates for flow path comparison."""
+"""Fit and freeze shared calibration candidates for flow evaluation."""
 
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import torch
-from scipy.optimize import minimize_scalar
-from scipy.spatial.distance import cdist, pdist
+from scipy.spatial.distance import pdist
 
 try:
-    from .metric import fixed_rbf_mmd_squared
+    from .calibration_method import (
+        CALIBRATION_METHODS, DEFAULT_CALIBRATION_METHOD, freeze_observed_calibration,
+    )
+    from .calibration_method import SharedTranslation as SharedTranslation
     from .utils import ensure_output_dir, load_json, save_json, sha256_file
 except ImportError:
-    from metric import fixed_rbf_mmd_squared
+    from calibration_method import (
+        CALIBRATION_METHODS, DEFAULT_CALIBRATION_METHOD, freeze_observed_calibration,
+    )
+    from calibration_method import SharedTranslation as SharedTranslation
     from utils import ensure_output_dir, load_json, save_json, sha256_file
-
-
-@dataclass(frozen=True)
-class SharedTranslation:
-    delta: float
-
-    def forward_condition(self, source_observed: torch.Tensor) -> torch.Tensor:
-        return source_observed + self.delta
-
-    def inverse_condition(self, target_observed: torch.Tensor) -> torch.Tensor:
-        return target_observed - self.delta
-
-    def push_forward(
-        self, source_state: torch.Tensor, source_velocity: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return source_state + self.delta, source_velocity
-
-
-def _fit_delta(source: np.ndarray, target: np.ndarray, bandwidth: float) -> float:
-    # Translating the source leaves its within-domain kernel unchanged.
-    # Minimize MMD by maximizing the cross-domain kernel mean.
-    distance_squared = cdist(source, target, metric="sqeuclidean")
-    cross_term = 2 * (source.sum(axis=1)[:, None] - target.sum(axis=1)[None, :])
-
-    def objective(delta: float) -> float:
-        shifted = distance_squared + delta * (cross_term + source.shape[1] * delta)
-        return -float(np.exp(-np.maximum(shifted, 0) / (2 * bandwidth**2)).mean())
-
-    # For source and target coordinates in [-1, 1], all cross-kernel
-    # terms peak at offsets in [-2, 2]. Refine the best grid interval.
-    grid = np.linspace(-2.0, 2.0, 81)
-    index = min(range(len(grid)), key=lambda i: objective(grid[i]))
-    bounds = (grid[max(0, index - 1)], grid[min(len(grid) - 1, index + 1)])
-    result = minimize_scalar(objective, method="bounded", bounds=bounds)
-    return float(result.x if result.success and result.fun < objective(grid[index]) else grid[index])
 
 
 def prepare(args: argparse.Namespace) -> Path:
@@ -62,6 +31,7 @@ def prepare(args: argparse.Namespace) -> Path:
         from Dataloader import GENE_LOCAL_PREPROCESSING, read_h5ad, scale_gene_local
         from source_flow import TARGET_ALL_SPOTS, TARGET_HELD_OUT_SPOTS, target_spot_partitions
 
+    method_name = getattr(args, "calibration_method", DEFAULT_CALIBRATION_METHOD)
     source_run = Path(args.source_run_dir).expanduser()
     target_run = Path(args.target_run_dir).expanduser() if args.target_run_dir else None
     source_info = load_json(source_run / "data_info.json")
@@ -146,33 +116,15 @@ def prepare(args: argparse.Namespace) -> Path:
     if not len(positive):
         raise ValueError("Training observations have no positive pairwise distance for RBF bandwidth.")
     bandwidth = float(np.median(positive))
-    train_delta = _fit_delta(source_fit, target_fit, bandwidth)
-
-    def validation_mmd(delta: float) -> float:
-        return fixed_rbf_mmd_squared(source_val + delta, target_val, bandwidth=bandwidth)
-
     # Full-spot calibration uses the same ST observations for fitting and selection.
-    offsets = (-0.10, -0.05, 0.0, 0.05, 0.10)
-    selected = min((0.0, *(train_delta + offset for offset in offsets)), key=validation_mmd)
-    candidates = []
-    for index, offset in enumerate(offsets, start=1):
-        delta = selected + offset
-        if abs(delta) < 1e-8:
-            continue  # The rank evaluator already computes the identity baseline.
-        inverse = target_val - delta
-        candidates.append({
-            "name": f"translation_{index:02d}",
-            "delta": delta,
-            "validation_mmd_squared": validation_mmd(delta),
-            "validation_inverse_outside_unit_range_fraction": float(
-                np.mean((inverse < -1) | (inverse > 1))
-            ),
-        })
+    calibration = freeze_observed_calibration(
+        method_name, source_fit, target_fit, source_val, target_val, bandwidth,
+    )
 
     output = ensure_output_dir(args.output_dir)
     np.save(output / "source_observed_test.npy", observed(sc, np.sort(source_test)).astype(np.float32))
     save_json({
-        "method": "shared_translation_v1",
+        **calibration,
         "fold": args.fold,
         "preprocessing": GENE_LOCAL_PREPROCESSING,
         "observed_genes": [gene for gene, keep in zip(genes, mask) if keep],
@@ -183,10 +135,6 @@ def prepare(args: argparse.Namespace) -> Path:
         "seed": args.seed,
         "max_fit_rows": args.max_fit_rows,
         "mmd_bandwidth": bandwidth,
-        "train_delta": train_delta,
-        "selected_delta": selected,
-        "baseline_validation_mmd_squared": validation_mmd(0.0),
-        "candidates": candidates,
     }, output / "calibration.json")
     return output
 
@@ -202,6 +150,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--sc-path")
     parser.add_argument("--spatial-path")
     parser.add_argument("--output-dir", required=True)
+    parser.add_argument(
+        "--calibration_method", "--calibration-method",
+        choices=CALIBRATION_METHODS, default=DEFAULT_CALIBRATION_METHOD,
+        help="Calibration map to fit on observed genes (default: translation).",
+    )
     parser.add_argument(
         "--max-fit-rows", type=int, default=512,
         help="Cap scRNA and held-out ST fit rows and the per-domain bandwidth sample.",
