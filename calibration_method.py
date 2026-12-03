@@ -52,25 +52,9 @@ class SharedTranslation:
 ExpressionArray = TypeVar("ExpressionArray", np.ndarray, torch.Tensor)
 
 
-def _scale_expression(values: ExpressionArray, scale: float) -> tuple[ExpressionArray, ExpressionArray]:
-    # In x = 2u - 1, multiplying log1p expression by scale is a fractional map.
-    # Linear tails match its endpoint slopes for ODE states outside [-1, 1].
-    where = torch.where if isinstance(values, torch.Tensor) else np.where
-    below = values < -1.0
-    above = values > 1.0
-    scaled = scale * (1.0 + values)
-    remaining = 1.0 - values
-    denominator = where(below, 2.0, where(above, 2.0 * scale, scaled + remaining))
-    mapped = where(
-        below, scaled - 1.0,
-        where(above, 1.0 + (values - 1.0) / scale, (scaled - remaining) / denominator),
-    )
-    return mapped, denominator
-
-
 @dataclass(frozen=True)
 class SharedMultiplication:
-    """Scale log1p expression with slope-matched linear tails for ODE states."""
+    """Multiply flow-model coordinates x = 2u - 1 by a shared positive scale."""
 
     scale: float
 
@@ -78,20 +62,16 @@ class SharedMultiplication:
         if not math.isfinite(self.scale) or self.scale <= 0:
             raise ValueError("Multiplication scale must be positive and finite.")
 
-    def forward_condition(self, source_observed: torch.Tensor) -> torch.Tensor:
-        mapped, _ = _scale_expression(source_observed, self.scale)
-        return mapped
+    def forward_condition(self, source_observed: ExpressionArray) -> ExpressionArray:
+        return source_observed * self.scale
 
     def inverse_condition(self, target_observed: torch.Tensor) -> torch.Tensor:
-        mapped, _ = _scale_expression(target_observed, 1.0 / self.scale)
-        return mapped
+        return target_observed / self.scale
 
     def push_forward(
         self, source_state: torch.Tensor, source_velocity: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        mapped, denominator = _scale_expression(source_state, self.scale)
-        derivative = 4.0 * self.scale / denominator.square()
-        return mapped, derivative * source_velocity
+        return self.forward_condition(source_state), source_velocity * self.scale
 
 
 def _minimize_on_grid(objective: Callable[[float], float], grid: np.ndarray) -> float:
@@ -122,7 +102,7 @@ def _fit_log_scale(source: np.ndarray, target: np.ndarray, bandwidth: float) -> 
         from metric import rbf_kernel_mean
 
     def objective(log_scale: float) -> float:
-        mapped, _ = _scale_expression(source, math.exp(log_scale))
+        mapped = SharedMultiplication(math.exp(log_scale)).forward_condition(source)
         # The target-target term is constant. The transformed source-source term varies.
         within_source = rbf_kernel_mean(mapped, mapped, bandwidth=bandwidth)
         cross_domain = rbf_kernel_mean(mapped, target, bandwidth=bandwidth)
@@ -162,7 +142,7 @@ DEFAULT_CALIBRATION_METHOD = "translation"
 CALIBRATION_METHODS = {
     "translation": CalibrationMethod("shared_translation_v1", "delta", SharedTranslation, _fit_delta),
     "multiplication": CalibrationMethod(
-        "shared_multiplication_v1", "scale", SharedMultiplication, _fit_log_scale, math.exp,
+        "shared_multiplication_v2", "scale", SharedMultiplication, _fit_log_scale, math.exp,
     ),
 }
 
@@ -171,7 +151,10 @@ def prepared_calibration_method(metadata: dict, requested: str | None) -> tuple[
     name = metadata.get("calibration_method", DEFAULT_CALIBRATION_METHOD)
     method = CALIBRATION_METHODS.get(name)
     if method is None or metadata.get("method") != method.artifact_method:
-        raise ValueError("Unrecognized method or format in calibration.json.")
+        raise ValueError(
+            f"Unrecognized calibration format {metadata.get('method')!r} for {name!r}. "
+            "Re-run prepare_observed_calibration.py for this method."
+        )
     if requested is not None and requested != name:
         raise ValueError(f"Requested calibration method {requested!r}, but calibration.json contains {name!r}.")
     return name, method

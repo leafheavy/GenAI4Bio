@@ -11,6 +11,7 @@ import pandas as pd
 import torch
 
 try:
+    from .calibration_method import SharedMultiplication, freeze_observed_calibration, prepared_calibration_method
     from .metric import calibration_rank_correlations, fixed_rbf_mmd_squared
     from .source_flow import (
         GENE_ATTENTION_ARCHITECTURE,
@@ -26,6 +27,7 @@ try:
         GeneAttentionSourceFlowBackbone,
     )
 except ImportError:
+    from calibration_method import SharedMultiplication, freeze_observed_calibration, prepared_calibration_method
     from metric import calibration_rank_correlations, fixed_rbf_mmd_squared
     from source_flow import (
         GENE_ATTENTION_ARCHITECTURE,
@@ -411,6 +413,31 @@ class FixedPathVelocityTests(unittest.TestCase):
 
 
 class CalibrationRankMetricTests(unittest.TestCase):
+    def test_multiplication_scales_model_coordinates_and_tangents(self) -> None:
+        state = torch.tensor([-1.5, -1.0, 0.0, 0.5, 1.0, 2.0], dtype=torch.float64)
+        velocity = torch.tensor([0.0, -2.0, 3.0, 0.0, 1.0, -1.0], dtype=state.dtype)
+        for scale in (0.5, 1.0, 2.0):
+            with self.subTest(scale=scale):
+                adapter = SharedMultiplication(scale)
+                torch.testing.assert_close(adapter.forward_condition(state), scale * state)
+                torch.testing.assert_close(adapter.inverse_condition(state), state / scale)
+                mapped, tangent = adapter.push_forward(state, velocity)
+                torch.testing.assert_close(mapped, scale * state)
+                torch.testing.assert_close(tangent, scale * velocity)
+
+    def test_multiplication_fit_and_artifact_use_model_coordinates(self) -> None:
+        source = np.array([[-0.6, 0.4], [0.0, -0.2], [0.3, 0.1], [-0.1, -0.4]])
+        target = 1.5 * source
+        metadata = freeze_observed_calibration("multiplication", source, target, source, target, 0.7)
+        self.assertAlmostEqual(metadata["train_scale"], 1.5, places=4)
+        self.assertAlmostEqual(metadata["selected_scale"], 1.5, places=4)
+        self.assertEqual(metadata["method"], "shared_multiplication_v2")
+        _, method = prepared_calibration_method(metadata, "multiplication")
+        adapter, _ = method.read_selected(metadata)
+        np.testing.assert_allclose(adapter.forward_condition(torch.from_numpy(source)), target, atol=1e-5)
+        with self.assertRaisesRegex(ValueError, "prepare_observed_calibration"):
+            prepared_calibration_method({**metadata, "method": "shared_multiplication_v1"}, "multiplication")
+
     def test_endpoint_mse_averages_evaluation_draws_before_clipping(self) -> None:
         try:
             from .flow_path_comparison import _endpoint_mse

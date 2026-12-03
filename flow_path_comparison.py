@@ -55,6 +55,7 @@ class CalibrationRankEvaluation:
     source_observed: np.ndarray | torch.Tensor
     mmd_bandwidth: float
     calibration_method: str | None = None
+    calibration_artifact_method: str | None = None
 
 
 @dataclass(frozen=True)
@@ -108,6 +109,7 @@ def _load_prepared_calibration(
         source_observed=observed,
         mmd_bandwidth=bandwidth,
         calibration_method=method_name,
+        calibration_artifact_method=metadata["method"],
     )
 
 
@@ -869,6 +871,7 @@ def _calibration_rank_scores(
     return table, {
         **calibration_rank_correlations(table),
         "calibration_method": evaluation.calibration_method,
+        "calibration_artifact_method": evaluation.calibration_artifact_method,
         "delta_convention": "baseline_minus_candidate",
         "mmd_bandwidth": evaluation.mmd_bandwidth,
         "heldout_source_observations": len(source_observed),
@@ -1079,6 +1082,7 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
         "preprocessing": source.checkpoint["preprocessing"],
         "target_spot_protocol": target_spot_protocol,
         "calibration_method": method_name,
+        "calibration_artifact_method": metadata["method"],
         **selected_parameters,
         "test_spots": len(test_indices),
         "evaluated_spots": len(spots),
