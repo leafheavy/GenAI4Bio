@@ -11,16 +11,16 @@ from scipy.spatial.distance import pdist
 
 try:
     from .calibration_method import (
-        CALIBRATION_METHODS, DEFAULT_CALIBRATION_METHOD, freeze_observed_calibration,
+        CALIBRATION_METHODS, DEFAULT_CALIBRATION_METHOD, calibration_outputs, freeze_observed_calibration,
     )
     from .calibration_method import SharedTranslation as SharedTranslation
-    from .utils import ensure_output_dir, load_json, save_json, sha256_file
+    from .utils import load_json, save_json, sha256_file
 except ImportError:
     from calibration_method import (
-        CALIBRATION_METHODS, DEFAULT_CALIBRATION_METHOD, freeze_observed_calibration,
+        CALIBRATION_METHODS, DEFAULT_CALIBRATION_METHOD, calibration_outputs, freeze_observed_calibration,
     )
     from calibration_method import SharedTranslation as SharedTranslation
-    from utils import ensure_output_dir, load_json, save_json, sha256_file
+    from utils import load_json, save_json, sha256_file
 
 
 def prepare(args: argparse.Namespace) -> Path:
@@ -121,9 +121,8 @@ def prepare(args: argparse.Namespace) -> Path:
         method_name, source_fit, target_fit, source_val, target_val, bandwidth,
     )
 
-    output = ensure_output_dir(args.output_dir)
-    np.save(output / "source_observed_test.npy", observed(sc, np.sort(source_test)).astype(np.float32))
-    save_json({
+    output = Path(args.output_dir).expanduser().resolve()
+    metadata = {
         **calibration,
         "fold": args.fold,
         "preprocessing": GENE_LOCAL_PREPROCESSING,
@@ -135,7 +134,10 @@ def prepare(args: argparse.Namespace) -> Path:
         "seed": args.seed,
         "max_fit_rows": args.max_fit_rows,
         "mmd_bandwidth": bandwidth,
-    }, output / "calibration.json")
+    }
+    with calibration_outputs(output, method_name, "source_observed_test.npy", "calibration.json") as (array_path, json_path):
+        np.save(array_path, observed(sc, np.sort(source_test)).astype(np.float32))
+        save_json(metadata, json_path)
     return output
 
 

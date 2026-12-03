@@ -18,7 +18,8 @@ from tqdm import tqdm
 
 try:
     from .calibration_method import (
-        CALIBRATION_METHODS, CalibrationAdapter, ObservedCalibrationAdapter, prepared_calibration_method,
+        CALIBRATION_METHODS, CalibrationAdapter, ObservedCalibrationAdapter,
+        calibration_filename, calibration_outputs, prepared_calibration_method,
     )
     from .random_re_masking import build_masked_condition
     from .source_flow import (
@@ -29,7 +30,8 @@ try:
     from .utils import ensure_output_dir, load_json, resolve_device, save_json, sha256_file
 except ImportError:
     from calibration_method import (
-        CALIBRATION_METHODS, CalibrationAdapter, ObservedCalibrationAdapter, prepared_calibration_method,
+        CALIBRATION_METHODS, CalibrationAdapter, ObservedCalibrationAdapter,
+        calibration_filename, calibration_outputs, prepared_calibration_method,
     )
     from random_re_masking import build_masked_condition
     from source_flow import (
@@ -72,8 +74,21 @@ def _calibration_metadata(
     target_spot_protocol: str = TARGET_HELD_OUT_SPOTS,
 ):
     root = Path(args.calibration_dir).expanduser()
-    metadata = load_json(root / "calibration.json")
-    method_name, method = prepared_calibration_method(metadata, getattr(args, "calibration_method", None))
+    requested = getattr(args, "calibration_method", None)
+    file_method = requested
+    if not (root / calibration_filename("calibration.json", file_method)).is_file():
+        # Older single-method directories store both files without a suffix.
+        if (root / "calibration.json").is_file():
+            file_method = None
+        elif requested is None:
+            available = [name for name in CALIBRATION_METHODS
+                         if (root / calibration_filename("calibration.json", name)).is_file()]
+            if len(available) > 1:
+                raise ValueError(f"Select a calibration in {root} with --calibration_method.")
+            if available:
+                file_method = available[0]
+    metadata = load_json(root / calibration_filename("calibration.json", file_method))
+    method_name, method = prepared_calibration_method(metadata, requested or file_method)
     source_info = load_json(Path(args.source_run_dir).expanduser().resolve() / "data_info.json")
     observed_genes = [gene for gene, keep in zip(source.genes, source.observed_mask) if keep]
     if (
@@ -86,15 +101,15 @@ def _calibration_metadata(
         or metadata.get("target_test_indices") != np.sort(test_indices).tolist()
     ):
         raise ValueError("Prepared calibration differs from the evaluation dataset, fold or ST spot protocol.")
-    return root, metadata, method_name, method
+    return root / calibration_filename("source_observed_test.npy", file_method), metadata, method_name, method
 
 
 def _load_prepared_calibration(
     args: argparse.Namespace, source, test_indices: np.ndarray,
     target_spot_protocol: str = TARGET_HELD_OUT_SPOTS,
 ) -> CalibrationRankEvaluation:
-    root, metadata, method_name, method = _calibration_metadata(args, source, test_indices, target_spot_protocol)
-    observed = np.load(root / "source_observed_test.npy", allow_pickle=False)
+    array_path, metadata, method_name, method = _calibration_metadata(args, source, test_indices, target_spot_protocol)
+    observed = np.load(array_path, allow_pickle=False)
     candidates = {item["name"]: method.read_candidate(item) for item in metadata["candidates"]}
     bandwidth = float(metadata["mmd_bandwidth"])
     if (
@@ -896,6 +911,32 @@ def _calibration_rank_scores(
     }
 
 
+def _save_ranked_comparison(
+    output: Path, evaluation: CalibrationRankEvaluation, scores: pd.DataFrame,
+    rank_summary: dict, summary: dict, *,
+    metrics: pd.DataFrame | None = None, control: pd.DataFrame | None = None,
+    control_summary: dict | None = None,
+) -> None:
+    tables = {"calibration_rank_scores.csv": scores}
+    reports = {"calibration_rank_summary.json": rank_summary}
+    if metrics is not None:
+        tables["path_comparison.csv"] = metrics
+    if control is not None:
+        tables["target_target_path_comparison.csv"] = control
+        reports["target_target_summary.json"] = control_summary
+    reports["summary.json"] = {
+        **summary,
+        "calibration_method": evaluation.calibration_method,
+        "calibration_artifact_method": evaluation.calibration_artifact_method,
+    }
+    with calibration_outputs(output, evaluation.calibration_method, *tables, *reports) as staged:
+        paths = dict(zip((*tables, *reports), staged))
+        for name, table in tables.items():
+            table.to_csv(paths[name], index=False)
+        for name, report in reports.items():
+            save_json(report, paths[name])
+
+
 def _load_baseline_results(args):
     root = Path(args.baseline_dir).expanduser().resolve()
     summary = load_json(root / "summary.json")
@@ -975,7 +1016,12 @@ def _run_with_baseline(args: argparse.Namespace, device: torch.device) -> None:
     ):
         raise ValueError("The ST spot protocol differs from the saved baseline.")
 
-    output = ensure_output_dir(args.output_dir)
+    output = Path(args.output_dir).expanduser().resolve() if args.calibration_dir else ensure_output_dir(args.output_dir)
+    summary.update(
+        baseline_dir=str(root), settings=vars(args), target_spot_protocol=target_spot_protocol
+    )
+    control = None
+    control_summary = None
     if args.calibration_dir:
         evaluation = _load_prepared_calibration(args, source, test_indices, target_spot_protocol)
         spots, candidate_losses, candidate_mse = _compare_saved_calibrations(
@@ -991,16 +1037,18 @@ def _run_with_baseline(args: argparse.Namespace, device: torch.device) -> None:
         )
         rank_summary["endpoint_evaluation_draws"] = args.evaluation_samples
         rank_summary["target_spot_protocol"] = target_spot_protocol
-        scores.to_csv(output / "calibration_rank_scores.csv", index=False)
-        save_json(rank_summary, output / "calibration_rank_summary.json")
     if args.target_target_control:
         control = _compare_target_seeds(args, source, test_indices, targets, device)
-        control.to_csv(output / "target_target_path_comparison.csv", index=False)
-        save_json(_target_seed_control_summary(metrics, control), output / "target_target_summary.json")
-    summary.update(
-        baseline_dir=str(root), settings=vars(args), target_spot_protocol=target_spot_protocol
-    )
-    save_json(summary, output / "summary.json")
+        control_summary = _target_seed_control_summary(metrics, control)
+    if args.calibration_dir:
+        _save_ranked_comparison(
+            output, evaluation, scores, rank_summary, summary, control=control, control_summary=control_summary,
+        )
+    else:
+        if control is not None:
+            control.to_csv(output / "target_target_path_comparison.csv", index=False)
+            save_json(control_summary, output / "target_target_summary.json")
+        save_json(summary, output / "summary.json")
     print(f"Evaluation using the saved baseline at {root} written to {output}.")
 
 
@@ -1046,7 +1094,7 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
                 args, source, test_indices, target_spot_protocol,
             )
             selected_calibration, selected_parameters = method.read_selected(metadata)
-            output = ensure_output_dir(args.output_dir)
+            output = Path(args.output_dir).expanduser().resolve()
             spots = _evaluation_spots(args, test_indices, np.random.default_rng(args.seed))
             genes = [gene for gene, keep in zip(source.genes, source.missing_mask) if keep]
             missing = source.missing_mask.to(source.target_expression.device)
@@ -1076,8 +1124,7 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
 
     table = pd.concat(tables, ignore_index=True)
     table["target_seed"] = table["target_seed"].astype("Int64")
-    table.to_csv(output / "gene_metrics.csv", index=False)
-    save_json({
+    summary = {
         "settings": vars(args),
         "preprocessing": source.checkpoint["preprocessing"],
         "target_spot_protocol": target_spot_protocol,
@@ -1094,7 +1141,10 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
             "delta_mse": reports[0]["mse"] - reports[1]["mse"],
             "gene_metric_improvement": _summarize_gene_metrics(paired),
         },
-    }, output / "completion_summary.json")
+    }
+    with calibration_outputs(output, method_name, "gene_metrics.csv", "completion_summary.json") as (csv_path, json_path):
+        table.to_csv(csv_path, index=False)
+        save_json(summary, json_path)
     print(f"Gene completion metrics saved to {output}.")
 
 
@@ -1143,7 +1193,10 @@ def run_comparison(
                         args, source, test_indices, target_spot_protocol
                     )
                     rank_candidates = rank_evaluation.candidates
-                output = ensure_output_dir(args.output_dir)
+                if rank_evaluation is not None and not save_reference:
+                    output = Path(args.output_dir).expanduser().resolve()
+                else:
+                    output = ensure_output_dir(args.output_dir)
             if plot_velocity:
                 velocity_by_seed[seed] = {}
                 seed_rows, _, _ = _compare_seed(
@@ -1196,20 +1249,10 @@ def run_comparison(
     by_seed = metrics.groupby("target_seed")[score_columns].mean()
     by_seed_time = metrics.groupby(["target_seed", "time"])[score_columns].mean()
     by_time = by_seed_time.groupby(level="time")
-    if rank_evaluation is not None:
-        rank_scores, rank_summary = _calibration_rank_scores(
-            rank_evaluation, source, sorted(metrics["spot_index"].unique().tolist()),
-            baseline_path_losses, candidate_path_losses, endpoint_losses,
-        )
-        rank_summary["endpoint_evaluation_draws"] = args.evaluation_samples
-        rank_summary["target_spot_protocol"] = target_spot_protocol
-        rank_scores.to_csv(output / "calibration_rank_scores.csv", index=False)
-        save_json(rank_summary, output / "calibration_rank_summary.json")
-    metrics_path = output / "path_comparison.csv"
-    metrics.to_csv(metrics_path, index=False)
-    if target_control is not None:
-        target_control.to_csv(output / "target_target_path_comparison.csv", index=False)
-        save_json(_target_seed_control_summary(metrics, target_control), output / "target_target_summary.json")
+    control_summary = _target_seed_control_summary(metrics, target_control) if target_control is not None else None
+    if rank_evaluation is None or save_reference:
+        metrics_path = output / "path_comparison.csv"
+        metrics.to_csv(metrics_path, index=False)
     baseline_metadata = {}
     if save_reference:
         baseline_metadata["baseline_reference"] = {
@@ -1219,7 +1262,7 @@ def run_comparison(
             "test_indices": test_indices.tolist(),
             "endpoint_mse": endpoint_losses[0],
         }
-    save_json({
+    summary = {
         "measure": "fixed_path_minimum_kinetic_velocity_gap",
         "primary_metric": primary_metric,
         "diagnostic_metrics": [
@@ -1257,7 +1300,23 @@ def run_comparison(
             if len(targets) > 1 else None
         ),
         **baseline_metadata,
-    }, output / "summary.json")
+    }
+    if rank_evaluation is not None:
+        rank_scores, rank_summary = _calibration_rank_scores(
+            rank_evaluation, source, sorted(metrics["spot_index"].unique().tolist()),
+            baseline_path_losses, candidate_path_losses, endpoint_losses,
+        )
+        rank_summary["endpoint_evaluation_draws"] = args.evaluation_samples
+        rank_summary["target_spot_protocol"] = target_spot_protocol
+        _save_ranked_comparison(
+            output, rank_evaluation, rank_scores, rank_summary, summary,
+            metrics=None if save_reference else metrics, control=target_control, control_summary=control_summary,
+        )
+    if rank_evaluation is None or save_reference:
+        if target_control is not None:
+            target_control.to_csv(output / "target_target_path_comparison.csv", index=False)
+            save_json(control_summary, output / "target_target_summary.json")
+        save_json(summary, output / "summary.json")
     print(f"Path comparison saved to {output}.")
 
 
@@ -1281,7 +1340,7 @@ def main(
     parser.add_argument("--calibration-dir", help="Evaluate frozen candidates from prepare_observed_calibration.py.")
     parser.add_argument(
         "--calibration_method", "--calibration-method", choices=CALIBRATION_METHODS,
-        help="Require this calibration method. Defaults to the method in calibration.json.",
+        help="Select calibration files for evaluation or dataset correlation summaries.",
     )
     parser.add_argument(
         "--completion-metrics", action="store_true",
@@ -1326,8 +1385,8 @@ def main(
     parser.add_argument("--seed", type=int, default=1202)
     parser.add_argument("--allow-failed-performance", action="store_true", help="Allow diagnostic use of completed checkpoints below their validation thresholds.")
     args = parser.parse_args(argv)
-    if args.calibration_method and not args.calibration_dir:
-        parser.error("--calibration_method requires --calibration-dir.")
+    if args.calibration_method and not (args.calibration_dir or args.statistic_correlation_dataset):
+        parser.error("--calibration_method requires --calibration-dir or --statistic-correlation-dataset.")
     if args.max_spots is None:
         args.max_spots = 0 if args.completion_metrics else 16
     if args.statistic_correlation_dataset:
@@ -1347,9 +1406,11 @@ def main(
 
         summary = summarize_cross_dataset_correlations(
             args.correlation_root, args.statistic_correlation_dataset, split_seed=args.correlation_split_seed,
+            calibration_method=args.calibration_method,
         )
-        output = ensure_output_dir(args.output_dir)
-        save_json(summary, output / "cross_dataset_correlations.json")
+        output = Path(args.output_dir).expanduser().resolve()
+        with calibration_outputs(output, args.calibration_method, "cross_dataset_correlations.json") as (path,):
+            save_json(summary, path)
         print(f"Dataset correlations saved to {output}.")
         return
 

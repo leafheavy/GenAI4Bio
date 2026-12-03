@@ -110,13 +110,19 @@ def _mean_defined_correlations(reports: Sequence[dict], count_key: str) -> dict:
 
 
 def summarize_cross_dataset_correlations(
-    root: str | Path, datasets: Sequence[str], *, split_seed: int = 0
+    root: str | Path, datasets: Sequence[str], *, split_seed: int = 0, calibration_method: str | None = None,
 ) -> dict:
     """Summarize within-fold Spearman coefficients from existing ranking outputs."""
+    try:
+        from .calibration_method import calibration_filename
+    except ImportError:
+        from calibration_method import calibration_filename
 
     if not datasets or any(not dataset for dataset in datasets) or len(set(datasets)) != len(datasets):
         raise ValueError("Provide a nonempty list of distinct dataset names.")
     root = Path(root).expanduser()
+    scores_name = calibration_filename("calibration_rank_scores.csv", calibration_method)
+    summary_name = calibration_filename("summary.json", calibration_method)
     subsets = ("all_candidates", "nonnegative_delta_mmd_squared")
     comparable_settings = ("num_times", "fit_samples", "evaluation_samples", "rff_features", "ode_steps", "ridge")
     sampling_settings: dict = {}
@@ -126,24 +132,25 @@ def summarize_cross_dataset_correlations(
         fold_directories = {}
         for path in root.iterdir():
             match = pattern.fullmatch(path.name)
-            if match and path.is_dir():
+            if match and (path / summary_name).is_file():
                 fold_directories[int(match[1])] = path
         if not fold_directories:
-            raise FileNotFoundError(f"No ranking directories for {dataset}_seed{split_seed} in {root}.")
+            raise FileNotFoundError(f"No {scores_name} for {dataset}_seed{split_seed} in {root}.")
 
         folds = []
         for fold, path in sorted(fold_directories.items()):
-            scores_path = path / "calibration_rank_scores.csv"
+            scores_path = path / scores_name
             table = pd.read_csv(scores_path)
             if (
                 table.empty or "candidate" not in table
                 or table["candidate"].isna().any() or table["candidate"].duplicated().any()
             ):
                 raise ValueError(f"Expected one score row per distinct candidate in {scores_path}.")
-            summary = json.loads((path / "summary.json").read_text(encoding="utf-8"))
+            summary_path = path / summary_name
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
             settings = summary.get("settings", {})
             if settings.get("fold", fold) != fold:
-                raise ValueError(f"Fold in {path / 'summary.json'} differs from its directory name.")
+                raise ValueError(f"Fold in {summary_path} differs from its directory name.")
             test_spots, evaluated_spots = summary.get("test_spots"), summary.get("evaluated_spots")
             protocol = {key: settings[key] for key in comparable_settings if key in settings}
             protocol["target_spot_protocol"] = summary.get("target_spot_protocol", "random_60_20_20")
@@ -183,6 +190,7 @@ def summarize_cross_dataset_correlations(
 
     return {
         "split_seed": split_seed,
+        "calibration_method": calibration_method,
         "sampling_settings": sampling_settings,
         "datasets": dataset_reports,
         "dataset_equal_mean": {

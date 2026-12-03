@@ -11,8 +11,11 @@ import pandas as pd
 import torch
 
 try:
-    from .calibration_method import SharedMultiplication, freeze_observed_calibration, prepared_calibration_method
-    from .metric import calibration_rank_correlations, fixed_rbf_mmd_squared
+    from .calibration_method import (
+        SharedMultiplication, calibration_filename, calibration_outputs, freeze_observed_calibration,
+        prepared_calibration_method,
+    )
+    from .metric import calibration_rank_correlations, fixed_rbf_mmd_squared, summarize_cross_dataset_correlations
     from .source_flow import (
         GENE_ATTENTION_ARCHITECTURE,
         LEGACY_BATCH_ATTENTION_ARCHITECTURE,
@@ -27,8 +30,11 @@ try:
         GeneAttentionSourceFlowBackbone,
     )
 except ImportError:
-    from calibration_method import SharedMultiplication, freeze_observed_calibration, prepared_calibration_method
-    from metric import calibration_rank_correlations, fixed_rbf_mmd_squared
+    from calibration_method import (
+        SharedMultiplication, calibration_filename, calibration_outputs, freeze_observed_calibration,
+        prepared_calibration_method,
+    )
+    from metric import calibration_rank_correlations, fixed_rbf_mmd_squared, summarize_cross_dataset_correlations
     from source_flow import (
         GENE_ATTENTION_ARCHITECTURE,
         LEGACY_BATCH_ATTENTION_ARCHITECTURE,
@@ -437,6 +443,56 @@ class CalibrationRankMetricTests(unittest.TestCase):
         np.testing.assert_allclose(adapter.forward_condition(torch.from_numpy(source)), target, atol=1e-5)
         with self.assertRaisesRegex(ValueError, "prepare_observed_calibration"):
             prepared_calibration_method({**metadata, "method": "shared_multiplication_v1"}, "multiplication")
+
+    def test_shared_output_directory_replaces_only_the_selected_method(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            names = ("gene_metrics.csv", "completion_summary.json")
+            originals = (*names, "gene_metrics_multi.csv", "completion_summary_multi.json")
+            for name in originals:
+                (root / name).write_text(name, encoding="utf-8")
+            with self.assertRaises(FileNotFoundError):
+                with calibration_outputs(root, "multiplication", *names) as (csv_path, _):
+                    csv_path.write_text("new CSV", encoding="utf-8")
+            self.assertEqual({p.name: p.read_text(encoding="utf-8") for p in root.iterdir()},
+                             {name: name for name in originals})
+
+            with calibration_outputs(root, "multiplication", *names) as (csv_path, json_path):
+                csv_path.write_text("new CSV", encoding="utf-8")
+                json_path.write_text("new JSON", encoding="utf-8")
+            self.assertEqual({p.name: p.read_text(encoding="utf-8") for p in root.iterdir()}, {
+                "gene_metrics.csv": "gene_metrics.csv",
+                "completion_summary.json": "completion_summary.json",
+                "gene_metrics_multi.csv": "new CSV",
+                "completion_summary_multi.json": "new JSON",
+            })
+            self.assertEqual(calibration_filename("gene_metrics.csv", "spline"), "gene_metrics_spline.csv")
+
+    def test_cross_dataset_correlations_read_only_the_selected_method(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            expected = [(1, "translation", 1.0), (1, "multiplication", -1.0), (2, "translation", 1.0)]
+            for fold, method, direction in expected:
+                directory = Path(tmp) / f"dataset2_seed0_fold{fold}"
+                with calibration_outputs(directory, method, "calibration_rank_scores.csv", "summary.json") as (
+                    csv_path, json_path,
+                ):
+                    pd.DataFrame({
+                        "candidate": ["one", "two", "three"],
+                        "delta_mmd_squared": [1, 2, 3],
+                        "delta_path_loss": [1, 2, 3],
+                        "delta_mse": [direction * value for value in (1, 2, 3)],
+                    }).to_csv(csv_path, index=False)
+                    json_path.write_text(json.dumps({"settings": {"fold": fold}}), encoding="utf-8")
+
+            method = "multiplication"
+            data = summarize_cross_dataset_correlations(tmp, ["dataset2"], calibration_method=method)
+            folds = data["datasets"][0]["folds"]
+            self.assertEqual([result["fold"] for result in folds], [1])
+            self.assertAlmostEqual(folds[0]["all_candidates"]["spearman_delta_mmd_squared_vs_delta_mse"], -1)
+            translation = summarize_cross_dataset_correlations(tmp, ["dataset2"])
+            self.assertEqual([result["fold"] for result in translation["datasets"][0]["folds"]], [1, 2])
 
     def test_endpoint_mse_averages_evaluation_draws_before_clipping(self) -> None:
         try:
