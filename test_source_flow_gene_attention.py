@@ -15,7 +15,7 @@ import torch
 
 try:
     from .calibration_method import (
-        SharedMultiplication, calibration_filename, calibration_outputs, freeze_observed_calibration,
+        CALIBRATION_METHODS, SharedMultiplication, calibration_filename, calibration_outputs, freeze_observed_calibration,
         prepared_calibration_method,
     )
     from .metric import calibration_rank_correlations, fixed_rbf_mmd_squared, summarize_cross_dataset_correlations
@@ -34,7 +34,7 @@ try:
     )
 except ImportError:
     from calibration_method import (
-        SharedMultiplication, calibration_filename, calibration_outputs, freeze_observed_calibration,
+        CALIBRATION_METHODS, SharedMultiplication, calibration_filename, calibration_outputs, freeze_observed_calibration,
         prepared_calibration_method,
     )
     from metric import calibration_rank_correlations, fixed_rbf_mmd_squared, summarize_cross_dataset_correlations
@@ -512,6 +512,60 @@ class CompletionIdentityReuseTests(unittest.TestCase):
 
 
 class CalibrationRankMetricTests(unittest.TestCase):
+    def test_spline_round_trips_and_pushes_forward_velocity(self) -> None:
+        method = CALIBRATION_METHODS["spline_v1"]
+        coordinate = (-1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0)
+        spline = method.adapter(method.from_fit_coordinate(coordinate))
+        values = torch.linspace(-1, 1, 4097)
+        forward = spline.forward_condition(values)
+        inverse = spline.inverse_condition(values)
+        self.assertTrue((forward.diff() > 0).all())
+        for result in (forward, inverse):
+            torch.testing.assert_close(result[[0, -1]], values[[0, -1]], rtol=0, atol=0)
+            self.assertTrue((result.abs() <= 1).all())
+        torch.testing.assert_close(spline.forward_condition(inverse), values, atol=1e-6, rtol=1e-5)
+        torch.testing.assert_close(spline.inverse_condition(forward), values, atol=1e-5, rtol=0)
+
+        state = torch.tensor([[-1.5, -1.0, -0.37], [0.0, 1.0, 1.5]], dtype=torch.float64, requires_grad=True)
+        velocity = torch.tensor([[2.0, -3.0, 0.0], [-1.0, 0.2, -4.0]], dtype=state.dtype)
+        mapped, tangent = spline.push_forward(state, velocity)
+        slope, = torch.autograd.grad(spline.forward_condition(state).sum(), state)
+        self.assertTrue((slope > 0).all())
+        torch.testing.assert_close(tangent, slope * velocity, atol=1e-12, rtol=1e-12)
+        torch.testing.assert_close(spline.inverse_condition(mapped), state, atol=1e-12, rtol=0)
+        np.testing.assert_allclose(spline.forward_condition(state.detach().numpy()), mapped.detach().numpy())
+        outside = state.detach().abs() >= 1.0
+        torch.testing.assert_close(mapped[outside], state[outside], atol=0, rtol=0)
+        torch.testing.assert_close(tangent[outside], velocity[outside], atol=0, rtol=0)
+
+    def test_spline_fit_serializes_selected_and_ranking_maps(self) -> None:
+        source = np.random.default_rng(1212).uniform(-0.85, 0.8, (80, 3))
+        target = source + 0.28 * (1.0 - source**2)
+        metadata = freeze_observed_calibration("spline_v1", source[:60], target[:60], source[60:], target[60:], 1.1)
+        metadata = json.loads(json.dumps(metadata))
+        self.assertEqual(calibration_filename("calibration.json", "spline_v1"), "calibration_spline_v1.json")
+        self.assertEqual(metadata["method"], "shared_rational_quadratic_spline_v1")
+        _, method = prepared_calibration_method(metadata, "spline_v1")
+        selected, parameters = method.read_selected(metadata)
+        self.assertIsNotNone(selected)
+        self.assertEqual(parameters["selected_spline"], metadata["selected_spline"])
+        self.assertLess(
+            fixed_rbf_mmd_squared(selected.forward_condition(source[60:]), target[60:], bandwidth=1.1),
+            metadata["baseline_validation_mmd_squared"],
+        )
+        self.assertEqual(len(metadata["candidates"]), 5)
+        for candidate in metadata["candidates"]:
+            spline = method.read_candidate(candidate)
+            endpoint = torch.tensor([-1.0, 1.0])
+            torch.testing.assert_close(spline.inverse_condition(endpoint), endpoint, atol=0, rtol=0)
+            self.assertEqual(candidate["validation_inverse_outside_unit_range_fraction"], 0.0)
+
+        identity = freeze_observed_calibration("spline_v1", source[:60], source[:60], source[60:], source[60:], 1.1)
+        self.assertIsNone(method.read_selected(identity)[0])
+        self.assertTrue(identity["candidates"])
+        with self.assertRaisesRegex(ValueError, "Invalid prepared spline"):
+            method.read_candidate({"spline": {**metadata["selected_spline"], "x_knots": [-1.0, 1.0]}})
+
     def test_multiplication_scales_model_coordinates_and_tangents(self) -> None:
         state = torch.tensor([-1.5, -1.0, 0.0, 0.5, 1.0, 2.0], dtype=torch.float64)
         velocity = torch.tensor([0.0, -2.0, 3.0, 0.0, 1.0, -1.0], dtype=state.dtype)

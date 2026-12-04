@@ -12,12 +12,15 @@ from uuid import uuid4
 
 import numpy as np
 import torch
-from scipy.optimize import minimize_scalar
+from scipy.optimize import minimize, minimize_scalar
 from scipy.spatial.distance import cdist
 
 
 ExpressionArray = TypeVar("ExpressionArray", np.ndarray, torch.Tensor)
 MULTI2_MIN_SCALE = 1.05
+_SPLINE_BINS = 4
+_SPLINE_INTERIOR = _SPLINE_BINS - 1
+_SPLINE_IDENTITY = (0.0,) * (3 * _SPLINE_INTERIOR)
 
 
 class CalibrationAdapter(Protocol):
@@ -122,6 +125,110 @@ class SharedRotation:
         return mapped, source_velocity / radius_squared
 
 
+@dataclass(frozen=True)
+class SharedMonotoneSpline:
+    """Durkan et al.'s rational-quadratic spline on [-1, 1], with identity tails."""
+
+    x_knots: tuple[float, ...]
+    y_knots: tuple[float, ...]
+    derivatives: tuple[float, ...]
+
+    def __post_init__(self) -> None:
+        for knots in (self.x_knots, self.y_knots):
+            if (
+                len(knots) != _SPLINE_BINS + 1 or not all(map(math.isfinite, knots))
+                or knots[0] != -1.0 or knots[-1] != 1.0
+                or any(left >= right for left, right in zip(knots, knots[1:]))
+            ):
+                raise ValueError("A spline needs five increasing knots with endpoints -1 and 1.")
+        if (
+            len(self.derivatives) != _SPLINE_BINS + 1
+            or any(not math.isfinite(d) or d <= 0 for d in self.derivatives)
+            or self.derivatives[0] != 1.0 or self.derivatives[-1] != 1.0
+        ):
+            raise ValueError("A spline needs five positive derivatives with unit endpoint slopes.")
+
+    @lru_cache(maxsize=32)
+    def _tensor_knots(self, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        return torch.tensor((self.x_knots, self.y_knots, self.derivatives), device=device, dtype=dtype)
+
+    def _transform(
+        self, values: ExpressionArray, *, inverse: bool = False, with_derivative: bool = False,
+    ) -> tuple[ExpressionArray, ExpressionArray | None]:
+        if isinstance(values, torch.Tensor):
+            xp = torch
+            # Solve the inverse in double precision before returning the model's dtype.
+            dtype = torch.float64 if inverse or values.dtype == torch.float64 else torch.float32
+            x_knots, y_knots, derivatives = self._tensor_knots(values.device, dtype)
+            inputs = values.to(dtype=dtype)
+        else:
+            xp = np
+            dtype = np.result_type(values.dtype, np.float32)
+            x_knots, y_knots, derivatives = np.asarray((self.x_knots, self.y_knots, self.derivatives), dtype=dtype)
+            inputs = values.astype(dtype, copy=False)
+
+        inside = (inputs > -1.0) & (inputs < 1.0)
+        interior = xp.where(inside, inputs, 0.0)
+        knots = y_knots if inverse else x_knots
+        index = xp.searchsorted(knots[1:-1], interior, side="right")
+        x_left, y_left = x_knots[index], y_knots[index]
+        width = x_knots[index + 1] - x_left
+        height = y_knots[index + 1] - y_left
+        secant = height / width
+        left_slope, right_slope = derivatives[index], derivatives[index + 1]
+
+        derivative = None
+        if inverse:
+            fraction = (interior - y_left) / height
+            # Eq. 6–8 divided by bin height, with the discriminant as a sum of nonnegative terms.
+            linear = (1.0 - fraction) * left_slope - fraction * right_slope
+            scaled = 2.0 * secant * fraction
+            root = xp.sqrt(linear**2 + 2.0 * secant * scaled * (1.0 - fraction))
+            position = scaled / (linear + scaled + root)
+            mapped = x_left + width * position
+        else:
+            position = (interior - x_left) / width
+            complement = 1.0 - position
+            cross = position * complement
+            denominator = secant * (position**2 + complement**2) + (left_slope + right_slope) * cross
+            mapped = y_left + height * ((secant * position**2 + left_slope * cross) / denominator)
+            if with_derivative:
+                slope = (secant / denominator)**2 * (
+                    right_slope * position**2 + 2.0 * secant * cross + left_slope * complement**2
+                )
+                derivative = xp.where(inside, slope, 1.0)
+
+        result = xp.where(inside, mapped, inputs)
+        if isinstance(values, torch.Tensor) and values.is_floating_point():
+            result = result.to(dtype=values.dtype)
+        return result, derivative
+
+    def forward_condition(self, source_observed: ExpressionArray) -> ExpressionArray:
+        return self._transform(source_observed)[0]
+
+    def inverse_condition(self, target_observed: torch.Tensor) -> torch.Tensor:
+        return self._transform(target_observed, inverse=True)[0]
+
+    def push_forward(
+        self, source_state: torch.Tensor, source_velocity: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        mapped, derivative = self._transform(source_state, with_derivative=True)
+        assert derivative is not None
+        return mapped, (derivative * source_velocity).to(source_velocity.dtype)
+
+
+def _source_mmd_terms(mapped: np.ndarray, target: np.ndarray, bandwidth: float) -> float:
+    try:
+        from .metric import rbf_kernel_mean
+    except ImportError:
+        from metric import rbf_kernel_mean
+
+    # The target-target term is constant during fitting.
+    within_source = rbf_kernel_mean(mapped, mapped, bandwidth=bandwidth)
+    cross_domain = rbf_kernel_mean(mapped, target, bandwidth=bandwidth)
+    return within_source - 2.0 * cross_domain
+
+
 def _minimize_on_grid(objective: Callable[[float], float], grid: np.ndarray) -> float:
     index = min(range(len(grid)), key=lambda i: objective(grid[i]))
     bounds = (grid[max(0, index - 1)], grid[min(len(grid) - 1, index + 1)])
@@ -153,23 +260,15 @@ class CalibrationMethod:
     fit_override: Callable[[np.ndarray, np.ndarray, float], float] | None = None
     from_fit_coordinate: Callable[[float], float] = float
     minimum_coordinate: float | None = None
+    identity_coordinate = 0.0
 
     def fit(self, source: np.ndarray, target: np.ndarray, bandwidth: float) -> float:
         if self.fit_override is not None:
             return self.fit_override(source, target, bandwidth)
 
-        try:
-            from .metric import rbf_kernel_mean
-        except ImportError:
-            from metric import rbf_kernel_mean
-
         def objective(coordinate: float) -> float:
             adapter = self.adapter(self.from_fit_coordinate(coordinate))
-            mapped = adapter.forward_condition(source)
-            # The target-target term is constant; the source-source term varies.
-            within_source = rbf_kernel_mean(mapped, mapped, bandwidth=bandwidth)
-            cross_domain = rbf_kernel_mean(mapped, target, bandwidth=bandwidth)
-            return within_source - 2.0 * cross_domain
+            return _source_mmd_terms(adapter.forward_condition(source), target, bandwidth)
 
         lower = -2.0 if self.minimum_coordinate is None else self.minimum_coordinate
         return _minimize_on_grid(objective, np.linspace(lower, 2.0, 21))
@@ -184,6 +283,17 @@ class CalibrationMethod:
         # Keep enough distinct candidates for ranking near the lower bound.
         missing = len(nearby) - len(feasible)
         return feasible + tuple(nearby[-1] + offset * step for offset in range(1, missing + 1))
+
+    def selection_coordinates(self, fitted: float) -> tuple[float, ...]:
+        coordinates = self.nearby_coordinates(fitted)
+        if self.minimum_coordinate is None or self.minimum_coordinate <= self.identity_coordinate:
+            return (self.identity_coordinate, *coordinates)
+        return coordinates
+
+    def ranking_coordinates(self, _fitted: float, selected: float) -> Iterator[tuple[int, float]]:
+        for index, coordinate in enumerate(self.nearby_coordinates(selected), start=1):
+            if abs(coordinate) >= 1e-8:  # The rank evaluator already computes the identity baseline.
+                yield index, coordinate
 
     def read_candidate(self, metadata: dict) -> ObservedCalibrationAdapter:
         return self.adapter(self._read_parameter(metadata, self.parameter))
@@ -202,6 +312,76 @@ class CalibrationMethod:
         return float(value)
 
 
+class SplineCalibrationMethod:
+    artifact_method = "shared_rational_quadratic_spline_v1"
+    parameter = "spline"
+    identity_coordinate = _SPLINE_IDENTITY
+
+    @staticmethod
+    def from_fit_coordinate(coordinate: tuple[float, ...]) -> dict[str, list[float]]:
+        def knots(logits: tuple[float, ...]) -> list[float]:
+            # The last logit is fixed because adding the same constant to all logits has no effect.
+            sizes = np.exp((*logits, 0.0))
+            return [-1.0, *(-1.0 + np.cumsum(sizes[:-1]) * (2.0 / sizes.sum())).tolist(), 1.0]
+
+        return {
+            "x_knots": knots(coordinate[:_SPLINE_INTERIOR]),
+            "y_knots": knots(coordinate[_SPLINE_INTERIOR:2 * _SPLINE_INTERIOR]),
+            "derivatives": [1.0, *np.exp(coordinate[2 * _SPLINE_INTERIOR:]).tolist(), 1.0],
+        }
+
+    @staticmethod
+    def adapter(value: dict[str, list[float]]) -> SharedMonotoneSpline:
+        try:
+            x_knots = tuple(value["x_knots"])
+            y_knots = tuple(value["y_knots"])
+            derivatives = tuple(value["derivatives"])
+            return SharedMonotoneSpline(x_knots, y_knots, derivatives)
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError("Invalid prepared spline parameters.") from error
+
+    def fit(self, source: np.ndarray, target: np.ndarray, bandwidth: float) -> tuple[float, ...]:
+        source = np.asarray(source, dtype=np.float64)
+
+        def objective(coordinate: np.ndarray) -> float:
+            spline = self.adapter(self.from_fit_coordinate(tuple(coordinate)))
+            return _source_mmd_terms(spline.forward_condition(source), target, bandwidth)
+
+        initial = np.asarray(self.identity_coordinate)
+        baseline = objective(initial)
+        # Bound log widths, heights and slopes for stable float32 condition round-trips.
+        result = minimize(
+            objective, initial, method="L-BFGS-B", bounds=[(-1.0, 1.0)] * initial.size,
+        )
+        if np.isfinite(result.fun) and result.fun < baseline:
+            return tuple(result.x.tolist())
+        return self.identity_coordinate
+
+    @staticmethod
+    def _strengths(fitted: tuple[float, ...]) -> tuple[tuple[float, ...], ...]:
+        return tuple(tuple(strength * value for value in fitted) for strength in (0.2, 0.4, 0.6, 0.8, 1.0))
+
+    def selection_coordinates(self, fitted: tuple[float, ...]) -> tuple[tuple[float, ...], ...]:
+        return (self.identity_coordinate, *self._strengths(fitted))
+
+    def ranking_coordinates(
+        self, fitted: tuple[float, ...], _selected: tuple[float, ...],
+    ) -> Iterator[tuple[int, tuple[float, ...]]]:
+        # An identity-only fit still provides a valid candidate for the ranking entry point.
+        coordinates = (fitted,) if fitted == self.identity_coordinate else self._strengths(fitted)
+        return enumerate(coordinates, start=1)
+
+    def read_candidate(self, metadata: dict) -> SharedMonotoneSpline:
+        return self.adapter(metadata.get(self.parameter))
+
+    def read_selected(self, metadata: dict) -> tuple[SharedMonotoneSpline | None, dict]:
+        key = f"selected_{self.parameter}"
+        value = metadata.get(key)
+        spline = self.adapter(value)
+        identity = spline.x_knots == spline.y_knots and all(d == 1.0 for d in spline.derivatives)
+        return (None if identity else spline), {key: value}
+
+
 DEFAULT_CALIBRATION_METHOD = "translation"
 CALIBRATION_METHODS = {
     "translation": CalibrationMethod(
@@ -215,6 +395,7 @@ CALIBRATION_METHODS = {
         from_fit_coordinate=math.exp, minimum_coordinate=math.log(MULTI2_MIN_SCALE),
     ),
     "rotate": CalibrationMethod("shared_rotate_v1", "tau", SharedRotation),
+    "spline_v1": SplineCalibrationMethod(),
 }
 
 
@@ -248,7 +429,9 @@ def calibration_outputs(directory: str | Path, method: str | None, *filenames: s
             temporary.unlink(missing_ok=True)
 
 
-def prepared_calibration_method(metadata: dict, requested: str | None) -> tuple[str, CalibrationMethod]:
+def prepared_calibration_method(
+    metadata: dict, requested: str | None,
+) -> tuple[str, CalibrationMethod | SplineCalibrationMethod]:
     name = metadata.get("calibration_method", DEFAULT_CALIBRATION_METHOD)
     method = CALIBRATION_METHODS.get(name)
     if method is None or metadata.get("method") != method.artifact_method:
@@ -269,34 +452,30 @@ def freeze_observed_calibration(
     target_val: np.ndarray,
     bandwidth: float,
 ) -> dict:
-    """Fit on observed genes, select by validation MMD² and record nearby candidates."""
+    """Fit on observed genes, select by validation MMD² and record ranking candidates."""
     try:
         from .metric import fixed_rbf_mmd_squared
     except ImportError:
         from metric import fixed_rbf_mmd_squared
 
     method = CALIBRATION_METHODS[name]
+    identity = method.identity_coordinate
     fitted = method.fit(source_fit, target_fit, bandwidth)
     source_val_tensor = torch.from_numpy(source_val)
     target_val_tensor = torch.from_numpy(target_val)
 
     @lru_cache(maxsize=None)
-    def validation_mmd(coordinate: float) -> float:
-        if coordinate == 0.0:
+    def validation_mmd(coordinate: float | tuple[float, ...]) -> float:
+        if coordinate == identity:
             mapped = source_val
         else:
             adapter = method.adapter(method.from_fit_coordinate(coordinate))
             mapped = adapter.forward_condition(source_val_tensor).numpy()
         return fixed_rbf_mmd_squared(mapped, target_val, bandwidth=bandwidth)
 
-    validation_coordinates = method.nearby_coordinates(fitted)
-    if method.minimum_coordinate is None or method.minimum_coordinate <= 0.0:
-        validation_coordinates = (0.0, *validation_coordinates)
-    selected = min(validation_coordinates, key=validation_mmd)
+    selected = min(method.selection_coordinates(fitted), key=validation_mmd)
     candidates = []
-    for index, coordinate in enumerate(method.nearby_coordinates(selected), start=1):
-        if abs(coordinate) < 1e-8:
-            continue  # The rank evaluator already computes the identity baseline.
+    for index, coordinate in method.ranking_coordinates(fitted, selected):
         value = method.from_fit_coordinate(coordinate)
         inverse = method.adapter(value).inverse_condition(target_val_tensor).numpy()
         candidates.append({
@@ -313,6 +492,6 @@ def freeze_observed_calibration(
         "calibration_method": name,
         f"train_{method.parameter}": method.from_fit_coordinate(fitted),
         f"selected_{method.parameter}": method.from_fit_coordinate(selected),
-        "baseline_validation_mmd_squared": validation_mmd(0.0),
+        "baseline_validation_mmd_squared": validation_mmd(identity),
         "candidates": candidates,
     }
