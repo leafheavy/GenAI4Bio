@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -416,6 +419,99 @@ class FixedPathVelocityTests(unittest.TestCase):
         self.assertAlmostEqual(scores["half_squared_velocity_gap"], 1.25, places=7)
         self.assertAlmostEqual(scores["calibrated_half_squared_velocity_gap"], 1.25, places=7)
         self.assertAlmostEqual(scores["half_squared_velocity_gap_reduction"], 0.0, places=7)
+
+
+class CompletionIdentityReuseTests(unittest.TestCase):
+    def test_completion_reuses_saved_identity_for_legacy_and_current_reports(self) -> None:
+        try:
+            from . import flow_path_comparison as flow
+        except ImportError:
+            import flow_path_comparison as flow
+
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source_dir = root / "source"
+                calibration_dir = root / "calibration"
+                output = root / "completion"
+                checkpoint = source_dir / "checkpoints" / "fold_01.pt"
+                checkpoint.parent.mkdir(parents=True)
+                calibration_dir.mkdir()
+                checkpoint.write_bytes(b"source weights")
+                hashes = {"sc_sha256": "sc", "spatial_sha256": "st"}
+                (source_dir / "data_info.json").write_text(json.dumps({
+                    **hashes, "sc_h5ad": str(root / "sc.h5ad"), "spatial_h5ad": str(root / "st.h5ad"),
+                }), encoding="utf-8")
+                metadata = {
+                    **hashes, "fold": 1, "observed_genes": ["observed"],
+                    "target_test_indices": [0, 1, 2], "target_spot_protocol": "all_spots",
+                    "preprocessing": "gene_local_log1p_v1",
+                }
+                for filename, method, artifact, scale in (
+                    ("calibration_multi.json", "multiplication", "shared_multiplication_v2", 1.0),
+                    ("calibration_multi2.json", "multi2", "shared_multiplication_ge1_v1", 1.5),
+                ):
+                    (calibration_dir / filename).write_text(json.dumps({
+                        **metadata, "calibration_method": method, "method": artifact, "selected_scale": scale,
+                    }), encoding="utf-8")
+                source = SimpleNamespace(
+                    genes=("observed", "NA"), observed_mask=torch.tensor([True, False]),
+                    missing_mask=torch.tensor([False, True]), sampler=None,
+                    checkpoint={"preprocessing": metadata["preprocessing"]},
+                    target_expression=torch.tensor([[-1.0, -0.6], [0.0, 0.1], [0.9, 0.5]]),
+                )
+                identity = np.array([[0.3], [0.5], [0.7]])
+                calibrated = np.array([[0.2], [0.55], [0.75]])
+
+                def run(method, predictions, *extra):
+                    pairs = iter([(source, None, None, np.arange(3), None, None)])
+                    with patch.object(flow, "_load_pairs", return_value=pairs), patch.object(
+                        flow, "_completion_predictions", side_effect=predictions,
+                    ) as predict:
+                        flow.main([
+                            "--source-run-dir", str(source_dir), "--calibration-dir", str(calibration_dir),
+                            "--completion-metrics", "--calibration-method", method,
+                            "--output-dir", str(output), "--device", "cpu", *extra,
+                        ])
+                    return predict
+
+                run("multiplication", [identity]).assert_called_once()
+                baseline_path = output / "completion_summary_multi.json"
+                baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+                if legacy:
+                    baseline.pop("source_identity_inputs")
+                    baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
+                snapshot = baseline_path.read_bytes()
+
+                reuse = ("--completion-baseline-method", "multiplication")
+                predict = run("multi2", [calibrated], *reuse)
+                predict.assert_called_once()
+                self.assertIsInstance(predict.call_args.args[4], SharedMultiplication)
+                report_path = output / "completion_summary_multi2.json"
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+                self.assertEqual(report["source_identity_reused_from"], baseline_path.name)
+                self.assertEqual(report["by_method"][0], baseline["by_method"][0])
+                self.assertGreater(report["paired_source_mmd_vs_identity"]["delta_mse"], 0)
+
+                run("multi2", [identity, calibrated])
+                fresh = json.loads(report_path.read_text(encoding="utf-8"))
+                self.assertEqual(fresh["by_method"], report["by_method"])
+                self.assertEqual(fresh["paired_source_mmd_vs_identity"], report["paired_source_mmd_vs_identity"])
+                self.assertEqual(baseline_path.read_bytes(), snapshot)
+                with self.assertRaisesRegex(ValueError, "identity evaluation differs in seed"):
+                    run("multi2", [], *reuse, "--seed", "123")
+
+                multi2 = calibration_dir / "calibration_multi2.json"
+                selected = json.loads(multi2.read_text(encoding="utf-8"))
+                selected["selected_scale"] = 1.0
+                multi2.write_text(json.dumps(selected), encoding="utf-8")
+                run("multi2", [], *reuse).assert_not_called()
+                paired = json.loads(report_path.read_text(encoding="utf-8"))["paired_source_mmd_vs_identity"]
+                self.assertEqual(paired["delta_mse"], 0.0)
+                if not legacy:
+                    checkpoint.write_bytes(b"changed source weights")
+                    with self.assertRaisesRegex(ValueError, "checkpoint_sha256"):
+                        run("multi2", [], *reuse)
 
 
 class CalibrationRankMetricTests(unittest.TestCase):

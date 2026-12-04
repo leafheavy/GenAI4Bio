@@ -47,6 +47,7 @@ BASELINE_SETTINGS = (
     "fold", "max_spots", "num_times", "fit_samples", "evaluation_samples",
     "batch_size", "rff_features", "ode_steps", "ridge", "seed",
 )
+COMPLETION_IDENTITY_SETTINGS = ("fold", "fit_samples", "evaluation_samples", "batch_size", "ode_steps", "seed")
 
 
 @dataclass(frozen=True)
@@ -1063,6 +1064,72 @@ def _summarize_gene_metrics(scores: pd.DataFrame) -> dict:
     return summaries
 
 
+def _load_completion_identity(
+    args: argparse.Namespace, output: Path, checkpoint: Path, context: dict,
+) -> tuple[float, pd.DataFrame, str]:
+    method = args.completion_baseline_method
+    summary_path = output / calibration_filename("completion_summary.json", method)
+    csv_path = output / calibration_filename("gene_metrics.csv", method)
+    if not (summary_path.is_file() and csv_path.is_file()):
+        raise FileNotFoundError(f"Completion baseline reuse requires {summary_path} and {csv_path}.")
+
+    summary_mtime = summary_path.stat().st_mtime_ns
+    saved = load_json(summary_path)
+    settings = saved["settings"]
+    changed = [name for name in COMPLETION_IDENTITY_SETTINGS if settings.get(name) != getattr(args, name)]
+    changed.extend(
+        name for name in ("preprocessing", "evaluated_spot_indices", "missing_genes")
+        if saved.get(name) != context[name]
+    )
+    inputs = context["source_identity_inputs"]
+    if "source_identity_inputs" in saved:
+        changed.extend(
+            name for name, value in inputs.items() if saved["source_identity_inputs"].get(name) != value
+        )
+    else:
+        # Older summaries identify the inputs by path but do not include their hashes.
+        run_dir = checkpoint.parent.parent
+        saved_run = settings.get("source_run_dir")
+        if not saved_run or Path(saved_run).expanduser().resolve() != run_dir:
+            changed.append("source_run_dir")
+        data_info = load_json(run_dir / "data_info.json")
+        for name, default in (("sc_path", "sc_h5ad"), ("spatial_path", "spatial_h5ad")):
+            old = settings.get(name) or data_info.get(default)
+            new = getattr(args, name, None) or data_info.get(default)
+            if not old or not new or Path(old).expanduser().resolve() != Path(new).expanduser().resolve():
+                changed.append(name)
+        if settings.get("device") not in (args.device, inputs["device"]):
+            changed.append("device")
+        if checkpoint.stat().st_mtime_ns > summary_mtime:
+            changed.append("source checkpoint is newer than the baseline summary")
+    if changed:
+        raise ValueError(f"Cannot reuse {summary_path}: identity evaluation differs in {', '.join(changed)}.")
+
+    identity = [row for row in saved["by_method"] if row["method"] == "source_identity"]
+    if len(identity) != 1 or identity[0].get("target_seed") is not None:
+        raise ValueError(f"Expected one source_identity MSE entry in {summary_path}.")
+    mse = identity[0]["mse"]
+    if type(mse) not in (int, float) or not np.isfinite(mse) or mse < 0:
+        raise ValueError(f"Invalid source_identity MSE in {summary_path}.")
+
+    metrics = ("SPCC", "SSIM", "RMSE", "JS")
+    table = pd.read_csv(
+        csv_path, usecols=["gene", "method", *metrics],
+        dtype={"gene": str, "method": str, **dict.fromkeys(metrics, float)},
+        keep_default_na=False, na_values=dict.fromkeys(metrics, [""]), float_precision="round_trip",
+    )
+    scores = table.loc[table["method"] == "source_identity", ["gene", *metrics]].set_index("gene")
+    genes = context["missing_genes"]
+    if scores.index.has_duplicates or set(scores.index) != set(genes):
+        raise ValueError(f"Saved source_identity genes in {csv_path} differ from the current fold.")
+    scores = scores.reindex(genes)
+    if np.isinf(scores.to_numpy()).any() or _summarize_gene_metrics(scores) != identity[0]["gene_metrics"]:
+        raise ValueError(f"Saved source_identity scores in {csv_path} differ from {summary_path}.")
+    if summary_path.stat().st_mtime_ns != summary_mtime:
+        raise ValueError(f"Completion baseline changed while reading {summary_path}.")
+    return float(mse), scores, summary_path.name
+
+
 def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> None:
     try:
         from .metric import gene_metrics
@@ -1071,18 +1138,21 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
 
     reports = []
     tables = []
+    reused_identity = None
 
-    def record(method, prediction, *, target_seed=None):
+    def score_prediction(prediction):
         scores = gene_metrics(truth, prediction, genes=genes)
-        scores = scores.where(np.isfinite(scores))
+        mse = float(np.mean((prediction - truth) ** 2))
+        return mse, scores.where(np.isfinite(scores))
+
+    def record(method, mse, scores, *, target_seed=None):
         reports.append({
             "method": method,
             "target_seed": target_seed,
-            "mse": float(np.mean((prediction - truth) ** 2)),
+            "mse": mse,
             "gene_metrics": _summarize_gene_metrics(scores),
         })
         tables.append(scores.assign(method=method, target_seed=target_seed).reset_index())
-        return scores
 
     for source, sampler, target, test_indices, _, seed in _load_pairs(args, device):
         if not reports:
@@ -1101,17 +1171,35 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
             expression = source.target_expression[spots.tolist()][:, missing].cpu().numpy()
             truth = np.clip((expression + 1.0) / 2.0, 0.0, 1.0)
 
-            identity = _completion_predictions(
-                args, source, source.sampler, spots, progress_label=f"Fold {args.fold}, source_identity",
-            )
-            calibrated = identity
+            checkpoint = Path(args.source_run_dir).expanduser().resolve() / "checkpoints" / f"fold_{args.fold:02d}.pt"
+            identity_context = {
+                "preprocessing": source.checkpoint["preprocessing"],
+                "evaluated_spot_indices": spots.tolist(),
+                "missing_genes": genes,
+                "source_identity_inputs": {
+                    "checkpoint_sha256": sha256_file(checkpoint),
+                    "sc_sha256": metadata["sc_sha256"],
+                    "spatial_sha256": metadata["spatial_sha256"],
+                    "device": str(source.target_expression.device),
+                },
+            }
+            if getattr(args, "completion_baseline_method", None):
+                identity_mse, identity_scores, reused_identity = _load_completion_identity(
+                    args, output, checkpoint, identity_context,
+                )
+                print(f"Reusing source_identity from {output / reused_identity}.")
+            else:
+                identity_mse, identity_scores = score_prediction(_completion_predictions(
+                    args, source, source.sampler, spots, progress_label=f"Fold {args.fold}, source_identity",
+                ))
+            calibrated_mse, calibrated_scores = identity_mse, identity_scores
             if selected_calibration is not None:
-                calibrated = _completion_predictions(
+                calibrated_mse, calibrated_scores = score_prediction(_completion_predictions(
                     args, source, source.sampler, spots, selected_calibration,
                     progress_label=f"Fold {args.fold}, source_mmd",
-                )
-            identity_scores = record("source_identity", identity)
-            calibrated_scores = record("source_mmd", calibrated)
+                ))
+            record("source_identity", identity_mse, identity_scores)
+            record("source_mmd", calibrated_mse, calibrated_scores)
             paired = calibrated_scores - identity_scores
             paired[["RMSE", "JS"]] *= -1
 
@@ -1119,22 +1207,20 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
             prediction = _completion_predictions(
                 args, source, sampler, spots, progress_label=f"Fold {args.fold}, target_supervised seed {seed}",
             )
-            record("target_supervised", prediction, target_seed=seed)
+            record("target_supervised", *score_prediction(prediction), target_seed=seed)
         del sampler, target
 
     table = pd.concat(tables, ignore_index=True)
     table["target_seed"] = table["target_seed"].astype("Int64")
     summary = {
         "settings": vars(args),
-        "preprocessing": source.checkpoint["preprocessing"],
+        **identity_context,
         "target_spot_protocol": target_spot_protocol,
         "calibration_method": method_name,
         "calibration_artifact_method": metadata["method"],
         **selected_parameters,
         "test_spots": len(test_indices),
         "evaluated_spots": len(spots),
-        "evaluated_spot_indices": spots.tolist(),
-        "missing_genes": genes,
         "endpoint_evaluation_draws": args.evaluation_samples,
         "by_method": reports,
         "paired_source_mmd_vs_identity": {
@@ -1142,6 +1228,8 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
             "gene_metric_improvement": _summarize_gene_metrics(paired),
         },
     }
+    if reused_identity is not None:
+        summary["source_identity_reused_from"] = reused_identity
     with calibration_outputs(output, method_name, "gene_metrics.csv", "completion_summary.json") as (csv_path, json_path):
         table.to_csv(csv_path, index=False)
         save_json(summary, json_path)
@@ -1347,6 +1435,10 @@ def main(
         help="Score held-out genes for the identity source, validation-selected calibration, and each target flow.",
     )
     parser.add_argument(
+        "--completion-baseline-method", choices=CALIBRATION_METHODS,
+        help="Reuse source_identity from this method's saved completion results in --output-dir.",
+    )
+    parser.add_argument(
         "--save-baseline-reference", action="store_true",
         help="Save the reference paths and identity endpoint MSE for separate follow-up evaluations.",
     )
@@ -1385,6 +1477,8 @@ def main(
     parser.add_argument("--seed", type=int, default=1202)
     parser.add_argument("--allow-failed-performance", action="store_true", help="Allow diagnostic use of completed checkpoints below their validation thresholds.")
     args = parser.parse_args(argv)
+    if args.completion_baseline_method and not args.completion_metrics:
+        parser.error("--completion-baseline-method requires --completion-metrics.")
     if args.calibration_method and not (args.calibration_dir or args.statistic_correlation_dataset):
         parser.error("--calibration_method requires --calibration-dir or --statistic-correlation-dataset.")
     if args.max_spots is None:
