@@ -449,7 +449,7 @@ class CompletionIdentityReuseTests(unittest.TestCase):
                 }
                 for filename, method, artifact, scale in (
                     ("calibration_multi.json", "multiplication", "shared_multiplication_v2", 1.0),
-                    ("calibration_multi2.json", "multi2", "shared_multiplication_ge1_v1", 1.5),
+                    ("calibration_multi2.json", "multi2", "shared_multiplication_ge1.05_v1", 1.05),
                 ):
                     (calibration_dir / filename).write_text(json.dumps({
                         **metadata, "calibration_method": method, "method": artifact, "selected_scale": scale,
@@ -490,6 +490,7 @@ class CompletionIdentityReuseTests(unittest.TestCase):
                 report_path = output / "completion_summary_multi2.json"
                 report = json.loads(report_path.read_text(encoding="utf-8"))
                 self.assertEqual(report["source_identity_reused_from"], baseline_path.name)
+                self.assertEqual(report["selected_scale"], 1.05)
                 self.assertEqual(report["by_method"][0], baseline["by_method"][0])
                 self.assertGreater(report["paired_source_mmd_vs_identity"]["delta_mse"], 0)
 
@@ -501,12 +502,8 @@ class CompletionIdentityReuseTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "identity evaluation differs in seed"):
                     run("multi2", [], *reuse, "--seed", "123")
 
-                multi2 = calibration_dir / "calibration_multi2.json"
-                selected = json.loads(multi2.read_text(encoding="utf-8"))
-                selected["selected_scale"] = 1.0
-                multi2.write_text(json.dumps(selected), encoding="utf-8")
-                run("multi2", [], *reuse).assert_not_called()
-                paired = json.loads(report_path.read_text(encoding="utf-8"))["paired_source_mmd_vs_identity"]
+                run("multiplication", [], *reuse).assert_not_called()
+                paired = json.loads(baseline_path.read_text(encoding="utf-8"))["paired_source_mmd_vs_identity"]
                 self.assertEqual(paired["delta_mse"], 0.0)
                 if not legacy:
                     checkpoint.write_bytes(b"changed source weights")
@@ -532,7 +529,7 @@ class CalibrationRankMetricTests(unittest.TestCase):
         target = 1.5 * source
         for name, artifact in (
             ("multiplication", "shared_multiplication_v2"),
-            ("multi2", "shared_multiplication_ge1_v1"),
+            ("multi2", "shared_multiplication_ge1.05_v1"),
         ):
             with self.subTest(name=name):
                 metadata = freeze_observed_calibration(name, source, target, source, target, 0.7)
@@ -548,28 +545,32 @@ class CalibrationRankMetricTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "prepare_observed_calibration"):
                     prepared_calibration_method({**metadata, "method": "shared_multiplication_v1"}, name)
 
-    def test_multi2_keeps_identity_and_feasible_candidates_at_the_lower_bound(self) -> None:
+    def test_multi2_keeps_identity_as_a_baseline_and_enforces_the_lower_bound(self) -> None:
         source = np.array([[-0.6, 0.4], [0.0, -0.2], [0.3, 0.1], [-0.1, -0.4]])
         target = 0.5 * source
         unrestricted = freeze_observed_calibration("multiplication", source, target, source, target, 0.7)
         self.assertAlmostEqual(unrestricted["selected_scale"], 0.5, places=4)
 
         metadata = freeze_observed_calibration("multi2", source, target, source, target, 0.7)
-        self.assertEqual(metadata["train_scale"], 1.0)
-        self.assertEqual(metadata["selected_scale"], 1.0)
+        self.assertEqual(metadata["train_scale"], 1.05)
+        self.assertEqual(metadata["selected_scale"], 1.05)
+        baseline = fixed_rbf_mmd_squared(source, target, bandwidth=0.7)
+        self.assertEqual(metadata["baseline_validation_mmd_squared"], baseline)
         self.assertEqual(calibration_filename("calibration.json", "multi2"), "calibration_multi2.json")
         candidates = metadata["candidates"]
         self.assertGreaterEqual(len({item["scale"] for item in candidates}), 3)
         for item in candidates:
-            self.assertGreater(item["scale"], 1.0)
+            self.assertGreaterEqual(item["scale"], 1.05)
+            self.assertGreater(item["validation_mmd_squared"], baseline)
             self.assertEqual(item["validation_inverse_outside_unit_range_fraction"], 0.0)
 
         _, method = prepared_calibration_method(metadata, "multi2")
-        self.assertIsNone(method.read_selected(metadata)[0])
-        with self.assertRaisesRegex(ValueError, "at least 1"):
-            method.read_selected({**metadata, "selected_scale": 0.9})
-        with self.assertRaisesRegex(ValueError, "at least 1"):
-            method.read_candidate({"scale": 0.9})
+        adapter, _ = method.read_selected(metadata)
+        self.assertEqual(adapter.scale, 1.05)
+        with self.assertRaisesRegex(ValueError, r"at least 1\.05"):
+            method.read_selected({**metadata, "selected_scale": 1.0})
+        with self.assertRaisesRegex(ValueError, r"at least 1\.05"):
+            method.read_candidate({"scale": 1.04})
 
     def test_shared_output_directory_replaces_only_the_selected_method(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

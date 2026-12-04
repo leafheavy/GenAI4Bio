@@ -17,6 +17,7 @@ from scipy.spatial.distance import cdist
 
 
 ExpressionArray = TypeVar("ExpressionArray", np.ndarray, torch.Tensor)
+MULTI2_MIN_SCALE = 1.05
 
 
 class CalibrationAdapter(Protocol):
@@ -78,8 +79,8 @@ class SharedMultiplication:
 
 
 def _multi2_adapter(scale: float) -> SharedMultiplication:
-    if scale < 1.0:
-        raise ValueError("multi2 scale must be at least 1.")
+    if scale < MULTI2_MIN_SCALE:
+        raise ValueError(f"multi2 scale must be at least {MULTI2_MIN_SCALE:g}.")
     return SharedMultiplication(scale)
 
 
@@ -180,7 +181,7 @@ class CalibrationMethod:
             return nearby
 
         feasible = tuple(coordinate for coordinate in nearby if coordinate >= self.minimum_coordinate)
-        # Keep enough distinct candidates for ranking when the identity is selected.
+        # Keep enough distinct candidates for ranking near the lower bound.
         missing = len(nearby) - len(feasible)
         return feasible + tuple(nearby[-1] + offset * step for offset in range(1, missing + 1))
 
@@ -190,8 +191,8 @@ class CalibrationMethod:
     def read_selected(self, metadata: dict) -> tuple[ObservedCalibrationAdapter | None, dict[str, float]]:
         key = f"selected_{self.parameter}"
         value = self._read_parameter(metadata, key)
-        adapter = None if value == self.from_fit_coordinate(0.0) else self.adapter(value)
-        return adapter, {key: value}
+        adapter = self.adapter(value)
+        return (None if value == self.from_fit_coordinate(0.0) else adapter), {key: value}
 
     @staticmethod
     def _read_parameter(metadata: dict, key: str) -> float:
@@ -210,8 +211,8 @@ CALIBRATION_METHODS = {
         "shared_multiplication_v2", "scale", SharedMultiplication, from_fit_coordinate=math.exp,
     ),
     "multi2": CalibrationMethod(
-        "shared_multiplication_ge1_v1", "scale", _multi2_adapter,
-        from_fit_coordinate=math.exp, minimum_coordinate=0.0,
+        f"shared_multiplication_ge{MULTI2_MIN_SCALE:g}_v1", "scale", _multi2_adapter,
+        from_fit_coordinate=math.exp, minimum_coordinate=math.log(MULTI2_MIN_SCALE),
     ),
     "rotate": CalibrationMethod("shared_rotate_v1", "tau", SharedRotation),
 }
@@ -281,11 +282,17 @@ def freeze_observed_calibration(
 
     @lru_cache(maxsize=None)
     def validation_mmd(coordinate: float) -> float:
-        adapter = method.adapter(method.from_fit_coordinate(coordinate))
-        mapped = adapter.forward_condition(source_val_tensor).numpy()
+        if coordinate == 0.0:
+            mapped = source_val
+        else:
+            adapter = method.adapter(method.from_fit_coordinate(coordinate))
+            mapped = adapter.forward_condition(source_val_tensor).numpy()
         return fixed_rbf_mmd_squared(mapped, target_val, bandwidth=bandwidth)
 
-    selected = min((0.0, *method.nearby_coordinates(fitted)), key=validation_mmd)
+    validation_coordinates = method.nearby_coordinates(fitted)
+    if method.minimum_coordinate is None or method.minimum_coordinate <= 0.0:
+        validation_coordinates = (0.0, *validation_coordinates)
+    selected = min(validation_coordinates, key=validation_mmd)
     candidates = []
     for index, coordinate in enumerate(method.nearby_coordinates(selected), start=1):
         if abs(coordinate) < 1e-8:
