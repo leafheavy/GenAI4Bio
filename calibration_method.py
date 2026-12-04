@@ -21,6 +21,7 @@ MULTI2_MIN_SCALE = 1.05
 _SPLINE_BINS = 4
 _SPLINE_INTERIOR = _SPLINE_BINS - 1
 _SPLINE_IDENTITY = (0.0,) * (3 * _SPLINE_INTERIOR)
+_SPLINE_MAX_ENDPOINT_EXPANSION = 0.5
 
 
 class CalibrationAdapter(Protocol):
@@ -127,11 +128,13 @@ class SharedRotation:
 
 @dataclass(frozen=True)
 class SharedMonotoneSpline:
-    """Durkan et al.'s rational-quadratic spline on [-1, 1], with identity tails."""
+    """Durkan et al.'s spline with identity tails, optionally rescaled on output."""
 
     x_knots: tuple[float, ...]
     y_knots: tuple[float, ...]
     derivatives: tuple[float, ...]
+    epsilon_left: float = 0.0
+    epsilon_right: float = 0.0
 
     def __post_init__(self) -> None:
         for knots in (self.x_knots, self.y_knots):
@@ -147,6 +150,11 @@ class SharedMonotoneSpline:
             or self.derivatives[0] != 1.0 or self.derivatives[-1] != 1.0
         ):
             raise ValueError("A spline needs five positive derivatives with unit endpoint slopes.")
+        if any(
+            not 0.0 <= epsilon <= _SPLINE_MAX_ENDPOINT_EXPANSION
+            for epsilon in (self.epsilon_left, self.epsilon_right)
+        ):
+            raise ValueError(f"Spline endpoint expansions must be in [0, {_SPLINE_MAX_ENDPOINT_EXPANSION:g}].")
 
     @lru_cache(maxsize=32)
     def _tensor_knots(self, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -155,17 +163,26 @@ class SharedMonotoneSpline:
     def _transform(
         self, values: ExpressionArray, *, inverse: bool = False, with_derivative: bool = False,
     ) -> tuple[ExpressionArray, ExpressionArray | None]:
+        expanded = self.epsilon_left > 0.0 or self.epsilon_right > 0.0
+        lower = -1.0 - self.epsilon_left
+        scale = ((1.0 + self.epsilon_right) - lower) / 2.0
         if isinstance(values, torch.Tensor):
             xp = torch
-            # Solve the inverse in double precision before returning the model's dtype.
-            dtype = torch.float64 if inverse or values.dtype == torch.float64 else torch.float32
+            # The expanded forward map and inverse both round back to the model's dtype at the end.
+            dtype = torch.float64 if inverse or expanded or values.dtype == torch.float64 else torch.float32
             x_knots, y_knots, derivatives = self._tensor_knots(values.device, dtype)
             inputs = values.to(dtype=dtype)
         else:
             xp = np
             dtype = np.result_type(values.dtype, np.float32)
-            x_knots, y_knots, derivatives = np.asarray((self.x_knots, self.y_knots, self.derivatives), dtype=dtype)
-            inputs = values.astype(dtype, copy=False)
+            working_dtype = np.float64 if expanded else dtype
+            x_knots, y_knots, derivatives = np.asarray(
+                (self.x_knots, self.y_knots, self.derivatives), dtype=working_dtype,
+            )
+            inputs = values.astype(working_dtype, copy=False)
+
+        if expanded and inverse:
+            inputs = (inputs - lower) / scale - 1.0
 
         inside = (inputs > -1.0) & (inputs < 1.0)
         interior = xp.where(inside, inputs, 0.0)
@@ -199,8 +216,15 @@ class SharedMonotoneSpline:
                 derivative = xp.where(inside, slope, 1.0)
 
         result = xp.where(inside, mapped, inputs)
+        if expanded and not inverse:
+            # Rescale the identity tails too, matching the slopes at both endpoints.
+            result = (lower + scale) + scale * result
+            if derivative is not None:
+                derivative = scale * derivative
         if isinstance(values, torch.Tensor) and values.is_floating_point():
             result = result.to(dtype=values.dtype)
+        elif isinstance(values, np.ndarray):
+            result = result.astype(dtype, copy=False)
         return result, derivative
 
     def forward_condition(self, source_observed: ExpressionArray) -> ExpressionArray:
@@ -312,31 +336,41 @@ class CalibrationMethod:
         return float(value)
 
 
+@dataclass(frozen=True)
 class SplineCalibrationMethod:
-    artifact_method = "shared_rational_quadratic_spline_v1"
+    artifact_method: str = "shared_rational_quadratic_spline_v1"
+    expand_output: bool = False
     parameter = "spline"
-    identity_coordinate = _SPLINE_IDENTITY
 
-    @staticmethod
-    def from_fit_coordinate(coordinate: tuple[float, ...]) -> dict[str, list[float]]:
+    @property
+    def identity_coordinate(self) -> tuple[float, ...]:
+        return (*_SPLINE_IDENTITY, 0.0, 0.0) if self.expand_output else _SPLINE_IDENTITY
+
+    def from_fit_coordinate(self, coordinate: tuple[float, ...]) -> dict[str, float | list[float]]:
         def knots(logits: tuple[float, ...]) -> list[float]:
             # The last logit is fixed because adding the same constant to all logits has no effect.
             sizes = np.exp((*logits, 0.0))
             return [-1.0, *(-1.0 + np.cumsum(sizes[:-1]) * (2.0 / sizes.sum())).tolist(), 1.0]
 
-        return {
+        shape_dimension = len(_SPLINE_IDENTITY)
+        parameters: dict[str, float | list[float]] = {
             "x_knots": knots(coordinate[:_SPLINE_INTERIOR]),
             "y_knots": knots(coordinate[_SPLINE_INTERIOR:2 * _SPLINE_INTERIOR]),
-            "derivatives": [1.0, *np.exp(coordinate[2 * _SPLINE_INTERIOR:]).tolist(), 1.0],
+            "derivatives": [1.0, *np.exp(coordinate[2 * _SPLINE_INTERIOR:shape_dimension]).tolist(), 1.0],
         }
+        if self.expand_output:
+            epsilon_left, epsilon_right = coordinate[shape_dimension:]
+            parameters["epsilon_left"] = float(epsilon_left)
+            parameters["epsilon_right"] = float(epsilon_right)
+        return parameters
 
-    @staticmethod
-    def adapter(value: dict[str, list[float]]) -> SharedMonotoneSpline:
+    def adapter(self, value: dict) -> SharedMonotoneSpline:
         try:
             x_knots = tuple(value["x_knots"])
             y_knots = tuple(value["y_knots"])
             derivatives = tuple(value["derivatives"])
-            return SharedMonotoneSpline(x_knots, y_knots, derivatives)
+            expansion = (value["epsilon_left"], value["epsilon_right"]) if self.expand_output else (0.0, 0.0)
+            return SharedMonotoneSpline(x_knots, y_knots, derivatives, *expansion)
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError("Invalid prepared spline parameters.") from error
 
@@ -350,9 +384,10 @@ class SplineCalibrationMethod:
         initial = np.asarray(self.identity_coordinate)
         baseline = objective(initial)
         # Bound log widths, heights and slopes for stable float32 condition round-trips.
-        result = minimize(
-            objective, initial, method="L-BFGS-B", bounds=[(-1.0, 1.0)] * initial.size,
-        )
+        bounds = [(-1.0, 1.0)] * len(_SPLINE_IDENTITY)
+        if self.expand_output:
+            bounds += [(0.0, _SPLINE_MAX_ENDPOINT_EXPANSION)] * 2
+        result = minimize(objective, initial, method="L-BFGS-B", bounds=bounds)
         if np.isfinite(result.fun) and result.fun < baseline:
             return tuple(result.x.tolist())
         return self.identity_coordinate
@@ -378,7 +413,10 @@ class SplineCalibrationMethod:
         key = f"selected_{self.parameter}"
         value = metadata.get(key)
         spline = self.adapter(value)
-        identity = spline.x_knots == spline.y_knots and all(d == 1.0 for d in spline.derivatives)
+        identity = (
+            spline.epsilon_left == spline.epsilon_right == 0.0
+            and spline.x_knots == spline.y_knots and all(d == 1.0 for d in spline.derivatives)
+        )
         return (None if identity else spline), {key: value}
 
 
@@ -396,6 +434,7 @@ CALIBRATION_METHODS = {
     ),
     "rotate": CalibrationMethod("shared_rotate_v1", "tau", SharedRotation),
     "spline_v1": SplineCalibrationMethod(),
+    "spline_v2": SplineCalibrationMethod("shared_rational_quadratic_spline_v2", expand_output=True),
 }
 
 

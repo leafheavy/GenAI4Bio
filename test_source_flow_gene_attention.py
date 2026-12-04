@@ -566,6 +566,54 @@ class CalibrationRankMetricTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid prepared spline"):
             method.read_candidate({"spline": {**metadata["selected_spline"], "x_knots": [-1.0, 1.0]}})
 
+    def test_spline_v2_expands_forward_and_keeps_inverse_conditions_in_range(self) -> None:
+        fixed_method = CALIBRATION_METHODS["spline_v1"]
+        expanded_method = CALIBRATION_METHODS["spline_v2"]
+        shape = (1.0, 1.0, -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, -1.0)
+        fixed = fixed_method.adapter(fixed_method.from_fit_coordinate(shape))
+        zero_expansion = expanded_method.adapter(expanded_method.from_fit_coordinate((*shape, 0.0, 0.0)))
+        expanded = expanded_method.adapter(expanded_method.from_fit_coordinate((*shape, 0.125, 0.5)))
+        lower, upper = -1.125, 1.5
+        scale = (upper - lower) / 2.0
+
+        state = torch.tensor([-1.75, -1.0, -0.45, 0.2, 1.0, 1.75], dtype=torch.float64)
+        velocity = torch.tensor([1.0, 0.25, -0.5, 0.0, 0.3, -2.0], dtype=state.dtype)
+        mapped, tangent = expanded.push_forward(state, velocity)
+        fixed_state, fixed_tangent = fixed.push_forward(state, velocity)
+        torch.testing.assert_close(zero_expansion.forward_condition(state), fixed_state, rtol=0, atol=0)
+        torch.testing.assert_close(mapped, lower + scale * (fixed_state + 1.0))
+        torch.testing.assert_close(mapped[[1, 4]], state.new_tensor([lower, upper]))
+        torch.testing.assert_close(tangent, scale * fixed_tangent)
+        torch.testing.assert_close(expanded.inverse_condition(mapped), state, rtol=0, atol=1e-12)
+
+        st_values = torch.linspace(-1.0, 1.0, 4097)
+        sc_values = expanded.inverse_condition(st_values)
+        self.assertTrue((sc_values.abs() <= 1.0).all())
+        torch.testing.assert_close(expanded.forward_condition(sc_values), st_values, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(expanded.forward_condition(state.numpy()), mapped.numpy())
+
+    def test_spline_v2_fits_and_serializes_endpoint_expansion(self) -> None:
+        source = np.random.default_rng(1212).uniform(-0.76, 0.55, (80, 3))
+        target = 1.25 * source + 0.18
+        metadata = freeze_observed_calibration("spline_v2", source[:60], target[:60], source[60:], target[60:], 1.1)
+        metadata = json.loads(json.dumps(metadata))
+        _, method = prepared_calibration_method(metadata, "spline_v2")
+        selected, parameters = method.read_selected(metadata)
+        self.assertEqual(calibration_filename("calibration.json", "spline_v2"), "calibration_spline_v2.json")
+        self.assertEqual(parameters["selected_spline"], metadata["selected_spline"])
+        self.assertGreater(selected.epsilon_left + selected.epsilon_right, 0.0)
+        self.assertLess(
+            fixed_rbf_mmd_squared(selected.forward_condition(source[60:]), target[60:], bandwidth=1.1),
+            metadata["baseline_validation_mmd_squared"],
+        )
+        for candidate in metadata["candidates"]:
+            self.assertEqual(candidate["validation_inverse_outside_unit_range_fraction"], 0.0)
+            self.assertIsNotNone(method.read_candidate(candidate))
+        with self.assertRaisesRegex(ValueError, "Invalid prepared spline"):
+            method.read_candidate({"spline": {**metadata["selected_spline"], "epsilon_left": -0.1}})
+        expansion_only = method.from_fit_coordinate((*method.identity_coordinate[:-2], 0.0, 0.1))
+        self.assertIsNotNone(method.read_selected({"selected_spline": expansion_only})[0])
+
     def test_multiplication_scales_model_coordinates_and_tangents(self) -> None:
         state = torch.tensor([-1.5, -1.0, 0.0, 0.5, 1.0, 2.0], dtype=torch.float64)
         velocity = torch.tensor([0.0, -2.0, 3.0, 0.0, 1.0, -1.0], dtype=state.dtype)
