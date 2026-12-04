@@ -434,15 +434,46 @@ class CalibrationRankMetricTests(unittest.TestCase):
     def test_multiplication_fit_and_artifact_use_model_coordinates(self) -> None:
         source = np.array([[-0.6, 0.4], [0.0, -0.2], [0.3, 0.1], [-0.1, -0.4]])
         target = 1.5 * source
-        metadata = freeze_observed_calibration("multiplication", source, target, source, target, 0.7)
-        self.assertAlmostEqual(metadata["train_scale"], 1.5, places=4)
-        self.assertAlmostEqual(metadata["selected_scale"], 1.5, places=4)
-        self.assertEqual(metadata["method"], "shared_multiplication_v2")
-        _, method = prepared_calibration_method(metadata, "multiplication")
-        adapter, _ = method.read_selected(metadata)
-        np.testing.assert_allclose(adapter.forward_condition(torch.from_numpy(source)), target, atol=1e-5)
-        with self.assertRaisesRegex(ValueError, "prepare_observed_calibration"):
-            prepared_calibration_method({**metadata, "method": "shared_multiplication_v1"}, "multiplication")
+        for name, artifact in (
+            ("multiplication", "shared_multiplication_v2"),
+            ("multi2", "shared_multiplication_ge1_v1"),
+        ):
+            with self.subTest(name=name):
+                metadata = freeze_observed_calibration(name, source, target, source, target, 0.7)
+                self.assertAlmostEqual(metadata["train_scale"], 1.5, places=4)
+                self.assertAlmostEqual(metadata["selected_scale"], 1.5, places=4)
+                self.assertEqual(metadata["method"], artifact)
+                _, method = prepared_calibration_method(metadata, name)
+                adapter, _ = method.read_selected(metadata)
+                np.testing.assert_allclose(adapter.forward_condition(torch.from_numpy(source)), target, atol=1e-5)
+                endpoints = torch.tensor([-1.0, 1.0])
+                self.assertTrue((adapter.inverse_condition(endpoints).abs() <= 1).all())
+                self.assertTrue((adapter.forward_condition(endpoints).abs() > 1).all())
+                with self.assertRaisesRegex(ValueError, "prepare_observed_calibration"):
+                    prepared_calibration_method({**metadata, "method": "shared_multiplication_v1"}, name)
+
+    def test_multi2_keeps_identity_and_feasible_candidates_at_the_lower_bound(self) -> None:
+        source = np.array([[-0.6, 0.4], [0.0, -0.2], [0.3, 0.1], [-0.1, -0.4]])
+        target = 0.5 * source
+        unrestricted = freeze_observed_calibration("multiplication", source, target, source, target, 0.7)
+        self.assertAlmostEqual(unrestricted["selected_scale"], 0.5, places=4)
+
+        metadata = freeze_observed_calibration("multi2", source, target, source, target, 0.7)
+        self.assertEqual(metadata["train_scale"], 1.0)
+        self.assertEqual(metadata["selected_scale"], 1.0)
+        self.assertEqual(calibration_filename("calibration.json", "multi2"), "calibration_multi2.json")
+        candidates = metadata["candidates"]
+        self.assertGreaterEqual(len({item["scale"] for item in candidates}), 3)
+        for item in candidates:
+            self.assertGreater(item["scale"], 1.0)
+            self.assertEqual(item["validation_inverse_outside_unit_range_fraction"], 0.0)
+
+        _, method = prepared_calibration_method(metadata, "multi2")
+        self.assertIsNone(method.read_selected(metadata)[0])
+        with self.assertRaisesRegex(ValueError, "at least 1"):
+            method.read_selected({**metadata, "selected_scale": 0.9})
+        with self.assertRaisesRegex(ValueError, "at least 1"):
+            method.read_candidate({"scale": 0.9})
 
     def test_shared_output_directory_replaces_only_the_selected_method(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

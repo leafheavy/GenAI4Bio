@@ -77,6 +77,12 @@ class SharedMultiplication:
         return self.forward_condition(source_state), source_velocity * self.scale
 
 
+def _multi2_adapter(scale: float) -> SharedMultiplication:
+    if scale < 1.0:
+        raise ValueError("multi2 scale must be at least 1.")
+    return SharedMultiplication(scale)
+
+
 @dataclass(frozen=True)
 class SharedRotation:
     """Add tau to tan(pi * x / 2) and recover x from the new angle."""
@@ -145,6 +151,7 @@ class CalibrationMethod:
     adapter: Callable[[float], ObservedCalibrationAdapter]
     fit_override: Callable[[np.ndarray, np.ndarray, float], float] | None = None
     from_fit_coordinate: Callable[[float], float] = float
+    minimum_coordinate: float | None = None
 
     def fit(self, source: np.ndarray, target: np.ndarray, bandwidth: float) -> float:
         if self.fit_override is not None:
@@ -163,7 +170,19 @@ class CalibrationMethod:
             cross_domain = rbf_kernel_mean(mapped, target, bandwidth=bandwidth)
             return within_source - 2.0 * cross_domain
 
-        return _minimize_on_grid(objective, np.linspace(-2.0, 2.0, 21))
+        lower = -2.0 if self.minimum_coordinate is None else self.minimum_coordinate
+        return _minimize_on_grid(objective, np.linspace(lower, 2.0, 21))
+
+    def nearby_coordinates(self, center: float) -> tuple[float, ...]:
+        step = 0.05
+        nearby = tuple(center + offset * step for offset in range(-2, 3))
+        if self.minimum_coordinate is None:
+            return nearby
+
+        feasible = tuple(coordinate for coordinate in nearby if coordinate >= self.minimum_coordinate)
+        # Keep enough distinct candidates for ranking when the identity is selected.
+        missing = len(nearby) - len(feasible)
+        return feasible + tuple(nearby[-1] + offset * step for offset in range(1, missing + 1))
 
     def read_candidate(self, metadata: dict) -> ObservedCalibrationAdapter:
         return self.adapter(self._read_parameter(metadata, self.parameter))
@@ -189,6 +208,10 @@ CALIBRATION_METHODS = {
     ),
     "multiplication": CalibrationMethod(
         "shared_multiplication_v2", "scale", SharedMultiplication, from_fit_coordinate=math.exp,
+    ),
+    "multi2": CalibrationMethod(
+        "shared_multiplication_ge1_v1", "scale", _multi2_adapter,
+        from_fit_coordinate=math.exp, minimum_coordinate=0.0,
     ),
     "rotate": CalibrationMethod("shared_rotate_v1", "tau", SharedRotation),
 }
@@ -262,11 +285,9 @@ def freeze_observed_calibration(
         mapped = adapter.forward_condition(source_val_tensor).numpy()
         return fixed_rbf_mmd_squared(mapped, target_val, bandwidth=bandwidth)
 
-    offsets = (-0.10, -0.05, 0.0, 0.05, 0.10)
-    selected = min((0.0, *(fitted + offset for offset in offsets)), key=validation_mmd)
+    selected = min((0.0, *method.nearby_coordinates(fitted)), key=validation_mmd)
     candidates = []
-    for index, offset in enumerate(offsets, start=1):
-        coordinate = selected + offset
+    for index, coordinate in enumerate(method.nearby_coordinates(selected), start=1):
         if abs(coordinate) < 1e-8:
             continue  # The rank evaluator already computes the identity baseline.
         value = method.from_fit_coordinate(coordinate)
