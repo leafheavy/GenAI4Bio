@@ -253,25 +253,41 @@ def _source_mmd_terms(mapped: np.ndarray, target: np.ndarray, bandwidth: float) 
     return within_source - 2.0 * cross_domain
 
 
-def _minimize_on_grid(objective: Callable[[float], float], grid: np.ndarray) -> float:
-    index = min(range(len(grid)), key=lambda i: objective(grid[i]))
+def _minimize_on_grid(
+    objective: Callable[[float], float], grid: np.ndarray, grid_scores: np.ndarray | None = None,
+) -> float:
+    if grid_scores is None:
+        grid_scores = np.array([objective(point) for point in grid])
+    index = int(np.argmin(grid_scores))
     bounds = (grid[max(0, index - 1)], grid[min(len(grid) - 1, index + 1)])
     result = minimize_scalar(objective, method="bounded", bounds=bounds)
-    return float(result.x if result.success and result.fun < objective(grid[index]) else grid[index])
+    return float(result.x if result.success and result.fun < grid_scores[index] else grid[index])
 
 
 def _fit_delta(source: np.ndarray, target: np.ndarray, bandwidth: float) -> float:
     # Translating the source leaves its within-domain kernel unchanged.
-    # Minimize MMD by maximizing the cross-domain kernel mean.
-    distance_squared = cdist(source, target, metric="sqeuclidean")
-    cross_term = 2 * (source.sum(axis=1)[:, None] - target.sum(axis=1)[None, :])
+    # Score all grid offsets before discarding each block of cross-domain distances.
+    target_sums = target.sum(axis=1)
+    rows_per_block = max(1, 512**2 // len(target))
+    denominator = 2 * bandwidth**2
+
+    def score_offsets(offsets: np.ndarray) -> np.ndarray:
+        totals = np.zeros(len(offsets), dtype=np.float64)
+        for start in range(0, len(source), rows_per_block):
+            rows = source[start:start + rows_per_block]
+            distance_squared = cdist(rows, target, metric="sqeuclidean")
+            cross_term = 2 * (rows.sum(axis=1)[:, None] - target_sums)
+            for index, delta in enumerate(offsets):
+                shifted = distance_squared + delta * (cross_term + source.shape[1] * delta)
+                totals[index] += np.exp(-np.maximum(shifted, 0) / denominator).sum()
+        return -totals / (len(source) * len(target))
 
     def objective(delta: float) -> float:
-        shifted = distance_squared + delta * (cross_term + source.shape[1] * delta)
-        return -float(np.exp(-np.maximum(shifted, 0) / (2 * bandwidth**2)).mean())
+        return float(score_offsets(np.array([delta]))[0])
 
     # All cross-kernel terms peak at offsets in [-2, 2].
-    return _minimize_on_grid(objective, np.linspace(-2.0, 2.0, 81))
+    grid = np.linspace(-2.0, 2.0, 81)
+    return _minimize_on_grid(objective, grid, score_offsets(grid))
 
 
 @dataclass(frozen=True)

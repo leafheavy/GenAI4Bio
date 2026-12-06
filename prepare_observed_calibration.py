@@ -92,8 +92,10 @@ def prepare(args: argparse.Namespace) -> Path:
         rng.permutation(sc.n_obs), [heldout_count, 2 * heldout_count]
     )
 
+    sample_limit = args.max_fit_rows or 512
+
     def subset(rows: np.ndarray) -> np.ndarray:
-        return np.sort(rng.choice(rows, size=min(args.max_fit_rows, len(rows)), replace=False))
+        return np.sort(rng.choice(rows, size=min(sample_limit, len(rows)), replace=False))
 
     def observed(adata, rows: np.ndarray) -> np.ndarray:
         matrix = adata[rows, mask].copy()
@@ -109,13 +111,20 @@ def prepare(args: argparse.Namespace) -> Path:
     source_val = observed(sc, subset(source_validation))
     target_val = target_fit if all_target_spots else observed(st, subset(target_validation))
     bandwidth_target = target_fit
-    if all_target_spots and len(target_fit) > args.max_fit_rows:
+    if all_target_spots and len(target_fit) > sample_limit:
         bandwidth_target = target_fit[subset(np.arange(len(target_fit)))]
     distances = pdist(np.concatenate((source_fit, bandwidth_target)))
     positive = distances[distances > 0]
     if not len(positive):
         raise ValueError("Training observations have no positive pairwise distance for RBF bandwidth.")
     bandwidth = float(np.median(positive))
+    # Keep the bandwidth and validation draws comparable with earlier runs.
+    # Only the training rows passed to the fit expand in the full-data protocol.
+    if args.max_fit_rows == 0:
+        if len(source_fit) < len(source_train):
+            source_fit = observed(sc, np.sort(source_train))
+        if len(target_fit) < len(target_train):
+            target_fit = observed(st, np.sort(target_train))
     # Full-spot calibration uses the same ST observations for fitting and selection.
     calibration = freeze_observed_calibration(
         method_name, source_fit, target_fit, source_val, target_val, bandwidth,
@@ -133,6 +142,10 @@ def prepare(args: argparse.Namespace) -> Path:
         "target_spot_protocol": target_spot_protocol,
         "seed": args.seed,
         "max_fit_rows": args.max_fit_rows,
+        "source_fit_count": len(source_fit),
+        "target_fit_count": len(target_fit),
+        "source_validation_count": len(source_val),
+        "target_validation_count": len(target_val),
         "mmd_bandwidth": bandwidth,
     }
     with calibration_outputs(output, method_name, "source_observed_test.npy", "calibration.json") as (array_path, json_path):
@@ -158,13 +171,15 @@ def main(argv: list[str] | None = None) -> None:
         help="Calibration map to fit on observed genes (default: translation).",
     )
     parser.add_argument(
-        "--max-fit-rows", type=int, default=512,
-        help="Cap scRNA and held-out ST fit rows and the per-domain bandwidth sample.",
+        "--max-fit-rows", type=int, default=0,
+        help="Use all training rows by default (0), with up to 512 rows per domain for bandwidth "
+             "and held-out validation. A limit of 2 or more restores capped sampling. "
+             "The all-spots ST protocol always uses every ST spot for fitting and validation.",
     )
     parser.add_argument("--seed", type=int, default=1212)
     args = parser.parse_args(argv)
-    if args.fold < 1 or args.max_fit_rows < 2 or args.seed < 0:
-        parser.error("Fold must be positive, max-fit-rows at least 2, and seed nonnegative.")
+    if args.fold < 1 or args.max_fit_rows < 0 or args.max_fit_rows == 1 or args.seed < 0:
+        parser.error("Fold must be positive, max-fit-rows must be 0 or at least 2, and seed nonnegative.")
     print(prepare(args))
 
 

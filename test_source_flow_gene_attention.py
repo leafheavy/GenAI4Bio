@@ -512,6 +512,71 @@ class CompletionIdentityReuseTests(unittest.TestCase):
 
 
 class CalibrationRankMetricTests(unittest.TestCase):
+    def test_translation_fit_with_unequal_row_counts_across_blocks(self) -> None:
+        source = np.random.default_rng(42).uniform(-0.6, 0.6, size=(400, 3))
+        target = np.repeat(source + 0.137, 2, axis=0)
+        delta = CALIBRATION_METHODS["translation"].fit(source, target, bandwidth=0.8)
+        self.assertAlmostEqual(delta, 0.137, places=5)
+
+    def test_prepare_fits_all_training_rows_and_preserves_validation(self) -> None:
+        try:
+            from anndata import AnnData
+            if __package__:
+                from . import prepare_observed_calibration as prepare
+                from .Dataloader import GENE_LOCAL_PREPROCESSING
+            else:
+                import prepare_observed_calibration as prepare
+                from Dataloader import GENE_LOCAL_PREPROCESSING
+        except ModuleNotFoundError as error:
+            self.skipTest(f"Preprocessing dependencies unavailable: {error}")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            genes = ["observed", "hidden"]
+            info = {"genes": genes}
+            for label, count in (("sc", 2600), ("spatial", 1050)):
+                path = root / f"{label}.h5ad"
+                data = AnnData(np.column_stack((np.arange(count, dtype=np.float32), np.zeros(count))))
+                data.var_names = genes
+                data.write_h5ad(path)
+                info[f"{label}_h5ad"] = str(path)
+                info[f"{label}_sha256"] = prepare.sha256_file(path)
+            for domain in ("source", "target"):
+                run = root / domain
+                (run / "checkpoints").mkdir(parents=True)
+                (run / "data_info.json").write_text(json.dumps(info), encoding="utf-8")
+                checkpoint = dict(method="source_flow", training_domain=domain, genes=genes, fold=1,
+                                  mask=[True, False], preprocessing=GENE_LOCAL_PREPROCESSING)
+                if domain == "target":
+                    checkpoint.update(train_indices=np.arange(630), validation_indices=np.arange(630, 840),
+                                      target_transfer_spot_indices=np.arange(840, 1050))
+                torch.save(checkpoint, run / "checkpoints/fold_01.pt")
+
+            output = root / "prepared"
+            args = ["--source-run-dir", str(root / "source"), "--output-dir", str(output)]
+            for target_args in ([], ["--target-run-dir", str(root / "target")]):
+                with self.subTest(held_out_st=bool(target_args)), patch.object(
+                    prepare, "freeze_observed_calibration", return_value={}
+                ) as fit:
+                    prepare.main([*args, *target_args, "--max-fit-rows", "512"])
+                    _, capped_sc, capped_st, old_sc_val, old_st_val, old_bw = fit.call_args.args
+                    prepare.main([*args, *target_args])
+                    _, sc, st, sc_val, st_val, bw = fit.call_args.args
+                    report = json.loads((output / "calibration.json").read_text())
+                    self.assertEqual((len(capped_sc), len(capped_st)), (512, 512 if target_args else 1050))
+                    self.assertEqual((len(sc), len(st)), (1560, 630 if target_args else 1050))
+                    self.assertEqual((report["source_fit_count"], report["target_fit_count"]), (len(sc), len(st)))
+                    np.testing.assert_array_equal(sc_val, old_sc_val)
+                    np.testing.assert_array_equal(st_val, old_st_val)
+                    self.assertEqual(bw, old_bw)
+                    sc_test = np.load(output / "source_observed_test.npy")
+                    self.assertFalse(np.intersect1d(sc.astype(np.float32), sc_test).size)
+                    self.assertFalse(np.intersect1d(sc, sc_val).size)
+                    if target_args:
+                        self.assertFalse(np.intersect1d(st, st_val).size)
+                    else:
+                        np.testing.assert_array_equal(st, st_val)
+
     def test_spline_round_trips_and_pushes_forward_velocity(self) -> None:
         method = CALIBRATION_METHODS["spline_v1"]
         coordinate = (-1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0)
