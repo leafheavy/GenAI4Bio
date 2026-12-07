@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,8 +19,8 @@ from tqdm import tqdm
 
 try:
     from .calibration_method import (
-        CALIBRATION_METHODS, CalibrationAdapter, ObservedCalibrationAdapter,
-        calibration_filename, calibration_outputs, prepared_calibration_method,
+        CALIBRATION_CHOICES, CALIBRATION_METHODS, SPATIAL_MEAN_BASES, CalibrationAdapter,
+        ObservedCalibrationAdapter, calibration_filename, calibration_outputs, prepared_calibration_method,
     )
     from .random_re_masking import build_masked_condition
     from .source_flow import (
@@ -27,11 +28,11 @@ try:
         load_source_flow_checkpoint, load_source_flow_run,
         target_spot_partitions as _target_partitions,
     )
-    from .utils import ensure_output_dir, load_json, resolve_device, save_json, sha256_file
+    from .utils import ensure_output_dir, load_json, nearest_spatial_rows, resolve_device, save_json, sha256_file
 except ImportError:
     from calibration_method import (
-        CALIBRATION_METHODS, CalibrationAdapter, ObservedCalibrationAdapter,
-        calibration_filename, calibration_outputs, prepared_calibration_method,
+        CALIBRATION_CHOICES, CALIBRATION_METHODS, SPATIAL_MEAN_BASES, CalibrationAdapter,
+        ObservedCalibrationAdapter, calibration_filename, calibration_outputs, prepared_calibration_method,
     )
     from random_re_masking import build_masked_condition
     from source_flow import (
@@ -39,7 +40,7 @@ except ImportError:
         load_source_flow_checkpoint, load_source_flow_run,
         target_spot_partitions as _target_partitions,
     )
-    from utils import ensure_output_dir, load_json, resolve_device, save_json, sha256_file
+    from utils import ensure_output_dir, load_json, nearest_spatial_rows, resolve_device, save_json, sha256_file
 
 
 BASELINE_REFERENCE_VERSION = 1
@@ -48,6 +49,7 @@ BASELINE_SETTINGS = (
     "batch_size", "rff_features", "ode_steps", "ridge", "seed",
 )
 COMPLETION_IDENTITY_SETTINGS = ("fold", "fit_samples", "evaluation_samples", "batch_size", "ode_steps", "seed")
+SPATIAL_MEAN_NEIGHBORS = 6
 
 
 @dataclass(frozen=True)
@@ -76,6 +78,8 @@ def _calibration_metadata(
 ):
     root = Path(args.calibration_dir).expanduser()
     requested = getattr(args, "calibration_method", None)
+    if getattr(args, "completion_metrics", False):
+        requested = SPATIAL_MEAN_BASES.get(requested, requested)
     file_method = requested
     if not (root / calibration_filename("calibration.json", file_method)).is_file():
         # Older single-method directories store both files without a suffix.
@@ -512,17 +516,39 @@ def _compare_time(
     return scores
 
 
-def _endpoint_prediction(samples: np.ndarray) -> np.ndarray:
-    return np.clip((samples.mean(axis=0) + 1.0) / 2.0, 0.0, 1.0)
+def _unit_expression(values: np.ndarray) -> np.ndarray:
+    return np.clip((values + 1.0) / 2.0, 0.0, 1.0)
 
 
 def _endpoint_mse(samples: np.ndarray, truth: np.ndarray, fit_samples: int) -> float:
-    prediction = _endpoint_prediction(samples[fit_samples:])
+    prediction = _unit_expression(samples[fit_samples:].mean(axis=0))
     return float(np.mean((prediction - truth) ** 2))
+
+
+def _completion_neighborhood(
+    coordinates: np.ndarray | None, test_indices: np.ndarray, spots: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return spots to predict once and each scored center's rows in that prediction array."""
+    if coordinates is None or coordinates.ndim != 2 or coordinates.shape[1] != 2:
+        raise ValueError("Spatial mean completion requires two spatial coordinates per ST spot.")
+    pool = np.sort(test_indices)
+    if not np.isfinite(coordinates[pool]).all():
+        raise ValueError("Spatial mean completion requires finite coordinates for the eligible ST spots.")
+    members = spots[:, None]
+    count = min(SPATIAL_MEAN_NEIGHBORS, len(pool) - 1)
+    if count:
+        neighbors = nearest_spatial_rows(coordinates[pool], count)
+        members = np.column_stack((spots, pool[neighbors[np.searchsorted(pool, spots)]]))
+    # Retain the usual RNG draws for each scored center, even when --max-spots selects a subset.
+    inference_spots = np.concatenate((spots, np.setdiff1d(members, spots)))
+    positions = np.empty(len(coordinates), dtype=np.intp)
+    positions[inference_spots] = np.arange(len(inference_spots))
+    return inference_spots, positions[members]
 
 
 def _completion_predictions(
     args, source, sampler, spots, calibration=None, *, progress_label: str = "Completion",
+    neighborhood: np.ndarray | None = None,
 ) -> np.ndarray:
     missing = source.missing_mask.to(source.target_expression.device)
     predictions = []
@@ -535,8 +561,11 @@ def _completion_predictions(
             sampler, condition, missing, noise[args.fit_samples:], (), args.batch_size,
             calibration=calibration, include_endpoint=True,
         )
-        predictions.append(_endpoint_prediction(endpoints))
-    return np.stack(predictions)
+        predictions.append(endpoints.mean(axis=0))
+    means = np.stack(predictions)
+    if neighborhood is not None:
+        means = means[neighborhood].mean(axis=1)
+    return _unit_expression(means)
 
 
 def _compare_seed(
@@ -610,7 +639,7 @@ def _compare_seed(
         }
         if score_endpoints:
             truth = source.target_expression[spot, missing].cpu().numpy()
-            truth = np.clip((truth + 1.0) / 2.0, 0.0, 1.0)
+            truth = _unit_expression(truth)
             baseline_mse += _endpoint_mse(source_samples[2], truth, args.fit_samples)
             for name, samples in candidate_samples.items():
                 candidate_mse[name] += _endpoint_mse(samples[2], truth, args.fit_samples)
@@ -977,7 +1006,7 @@ def _compare_saved_calibrations(args, root, source, test_indices, targets, candi
     )
     for spot_number, (spot, condition, noise) in enumerate(spot_inputs):
         truth = source.target_expression[spot, missing].cpu().numpy()
-        truth = np.clip((truth + 1.0) / 2.0, 0.0, 1.0)
+        truth = _unit_expression(truth)
         samples = {
             name: _path_samples(
                 source.sampler, condition, missing, noise, times, args.batch_size,
@@ -1081,6 +1110,8 @@ def _load_completion_identity(
         name for name in ("preprocessing", "evaluated_spot_indices", "missing_genes")
         if saved.get(name) != context[name]
     )
+    if saved.get("spatial_mean") != context.get("spatial_mean"):
+        changed.append("spatial_mean")
     inputs = context["source_identity_inputs"]
     if "source_identity_inputs" in saved:
         changed.extend(
@@ -1139,6 +1170,8 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
     reports = []
     tables = []
     reused_identity = None
+    requested_method = getattr(args, "calibration_method", None)
+    spatial_base = SPATIAL_MEAN_BASES.get(requested_method)
 
     def score_prediction(prediction):
         scores = gene_metrics(truth, prediction, genes=genes)
@@ -1164,12 +1197,13 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
                 args, source, test_indices, target_spot_protocol,
             )
             selected_calibration, selected_parameters = method.read_selected(metadata)
+            output_method = requested_method if spatial_base else method_name
             output = Path(args.output_dir).expanduser().resolve()
             spots = _evaluation_spots(args, test_indices, np.random.default_rng(args.seed))
             genes = [gene for gene, keep in zip(source.genes, source.missing_mask) if keep]
             missing = source.missing_mask.to(source.target_expression.device)
             expression = source.target_expression[spots.tolist()][:, missing].cpu().numpy()
-            truth = np.clip((expression + 1.0) / 2.0, 0.0, 1.0)
+            truth = _unit_expression(expression)
 
             checkpoint = Path(args.source_run_dir).expanduser().resolve() / "checkpoints" / f"fold_{args.fold:02d}.pt"
             identity_context = {
@@ -1183,19 +1217,37 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
                     "device": str(source.target_expression.device),
                 },
             }
-            if getattr(args, "completion_baseline_method", None):
+            inference_spots, neighborhood = spots, None
+            if spatial_base:
+                inference_spots, neighborhood = _completion_neighborhood(
+                    source.spatial_coordinates, test_indices, spots,
+                )
+                neighbor_rows = inference_spots[neighborhood].astype("<i8")
+                identity_context["spatial_mean"] = {
+                    "requested_neighbors": SPATIAL_MEAN_NEIGHBORS,
+                    "neighbors_per_center": neighborhood.shape[1] - 1,
+                    "pool_spots": len(test_indices),
+                    "inferred_spots": len(inference_spots),
+                    "neighbor_rows_sha256": hashlib.sha256(neighbor_rows.tobytes()).hexdigest(),
+                }
+            reuse_method = getattr(args, "completion_baseline_method", None)
+            if reuse_method and (reuse_method in SPATIAL_MEAN_BASES) != bool(spatial_base):
+                print(f"{reuse_method} uses different spatial averaging. Computing source_identity for this run.")
+                reuse_method = None
+            if reuse_method:
                 identity_mse, identity_scores, reused_identity = _load_completion_identity(
                     args, output, checkpoint, identity_context,
                 )
                 print(f"Reusing source_identity from {output / reused_identity}.")
             else:
                 identity_mse, identity_scores = score_prediction(_completion_predictions(
-                    args, source, source.sampler, spots, progress_label=f"Fold {args.fold}, source_identity",
+                    args, source, source.sampler, inference_spots, neighborhood=neighborhood,
+                    progress_label=f"Fold {args.fold}, source_identity",
                 ))
             calibrated_mse, calibrated_scores = identity_mse, identity_scores
             if selected_calibration is not None:
                 calibrated_mse, calibrated_scores = score_prediction(_completion_predictions(
-                    args, source, source.sampler, spots, selected_calibration,
+                    args, source, source.sampler, inference_spots, selected_calibration, neighborhood=neighborhood,
                     progress_label=f"Fold {args.fold}, source_mmd",
                 ))
             record("source_identity", identity_mse, identity_scores)
@@ -1205,7 +1257,8 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
 
         if sampler is not None:
             prediction = _completion_predictions(
-                args, source, sampler, spots, progress_label=f"Fold {args.fold}, target_supervised seed {seed}",
+                args, source, sampler, inference_spots, neighborhood=neighborhood,
+                progress_label=f"Fold {args.fold}, target_supervised seed {seed}",
             )
             record("target_supervised", *score_prediction(prediction), target_seed=seed)
         del sampler, target
@@ -1216,7 +1269,7 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
         "settings": vars(args),
         **identity_context,
         "target_spot_protocol": target_spot_protocol,
-        "calibration_method": method_name,
+        "calibration_method": output_method,
         "calibration_artifact_method": metadata["method"],
         **selected_parameters,
         "test_spots": len(test_indices),
@@ -1230,7 +1283,9 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
     }
     if reused_identity is not None:
         summary["source_identity_reused_from"] = reused_identity
-    with calibration_outputs(output, method_name, "gene_metrics.csv", "completion_summary.json") as (csv_path, json_path):
+    if spatial_base:
+        summary["base_calibration_method"] = method_name
+    with calibration_outputs(output, output_method, "gene_metrics.csv", "completion_summary.json") as (csv_path, json_path):
         table.to_csv(csv_path, index=False)
         save_json(summary, json_path)
     print(f"Gene completion metrics saved to {output}.")
@@ -1427,7 +1482,7 @@ def main(
     parser.add_argument("--output-dir")
     parser.add_argument("--calibration-dir", help="Evaluate frozen candidates from prepare_observed_calibration.py.")
     parser.add_argument(
-        "--calibration_method", "--calibration-method", choices=CALIBRATION_METHODS,
+        "--calibration_method", "--calibration-method", choices=CALIBRATION_CHOICES,
         help="Select calibration files for evaluation or dataset correlation summaries.",
     )
     parser.add_argument(
@@ -1435,7 +1490,7 @@ def main(
         help="Score held-out genes for the identity source, validation-selected calibration, and each target flow.",
     )
     parser.add_argument(
-        "--completion-baseline-method", choices=CALIBRATION_METHODS,
+        "--completion-baseline-method", choices=CALIBRATION_CHOICES,
         help="Reuse source_identity from this method's saved completion results in --output-dir.",
     )
     parser.add_argument(
@@ -1477,6 +1532,8 @@ def main(
     parser.add_argument("--seed", type=int, default=1202)
     parser.add_argument("--allow-failed-performance", action="store_true", help="Allow diagnostic use of completed checkpoints below their validation thresholds.")
     args = parser.parse_args(argv)
+    if args.calibration_method in SPATIAL_MEAN_BASES and not args.completion_metrics:
+        parser.error("Spatial averaging applies to --completion-metrics. For path ranking, select its pointwise base map.")
     if args.completion_baseline_method and not args.completion_metrics:
         parser.error("--completion-baseline-method requires --completion-metrics.")
     if args.calibration_method and not (args.calibration_dir or args.statistic_correlation_dataset):

@@ -76,6 +76,16 @@ def sha256_file(path: str | os.PathLike[str], chunk_size: int = 1024 * 1024) -> 
     return digest.hexdigest()
 
 
+def nearest_spatial_rows(
+    coordinates: np.ndarray, count: int, *, query_coordinates: np.ndarray | None = None,
+) -> np.ndarray:
+    """Return Euclidean nearest row indices. An omitted query excludes each row itself."""
+    from sklearn.neighbors import NearestNeighbors
+
+    search = NearestNeighbors(n_neighbors=count, metric="euclidean").fit(coordinates)
+    return search.kneighbors(query_coordinates, return_distance=False)
+
+
 def _json_default(value: Any) -> Any:
     if is_dataclass(value):
         return asdict(value)
@@ -146,6 +156,7 @@ __all__ = [
     "ensure_output_dir",
     "environment_snapshot",
     "load_json",
+    "nearest_spatial_rows",
     "resolve_device",
     "save_json",
     "set_seed",

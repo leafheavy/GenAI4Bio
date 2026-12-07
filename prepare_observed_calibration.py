@@ -11,13 +11,15 @@ from scipy.spatial.distance import pdist
 
 try:
     from .calibration_method import (
-        CALIBRATION_METHODS, DEFAULT_CALIBRATION_METHOD, calibration_outputs, freeze_observed_calibration,
+        CALIBRATION_CHOICES, DEFAULT_CALIBRATION_METHOD, SPATIAL_MEAN_BASES,
+        calibration_outputs, freeze_observed_calibration,
     )
     from .calibration_method import SharedTranslation as SharedTranslation
     from .utils import load_json, save_json, sha256_file
 except ImportError:
     from calibration_method import (
-        CALIBRATION_METHODS, DEFAULT_CALIBRATION_METHOD, calibration_outputs, freeze_observed_calibration,
+        CALIBRATION_CHOICES, DEFAULT_CALIBRATION_METHOD, SPATIAL_MEAN_BASES,
+        calibration_outputs, freeze_observed_calibration,
     )
     from calibration_method import SharedTranslation as SharedTranslation
     from utils import load_json, save_json, sha256_file
@@ -32,6 +34,7 @@ def prepare(args: argparse.Namespace) -> Path:
         from source_flow import TARGET_ALL_SPOTS, TARGET_HELD_OUT_SPOTS, target_spot_partitions
 
     method_name = getattr(args, "calibration_method", DEFAULT_CALIBRATION_METHOD)
+    method_name = SPATIAL_MEAN_BASES.get(method_name, method_name)
     source_run = Path(args.source_run_dir).expanduser()
     target_run = Path(args.target_run_dir).expanduser() if args.target_run_dir else None
     source_info = load_json(source_run / "data_info.json")
@@ -167,8 +170,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--output-dir", required=True)
     parser.add_argument(
         "--calibration_method", "--calibration-method",
-        choices=CALIBRATION_METHODS, default=DEFAULT_CALIBRATION_METHOD,
-        help="Calibration map to fit on observed genes (default: translation).",
+        choices=CALIBRATION_CHOICES, default=DEFAULT_CALIBRATION_METHOD,
+        help="Fit the pointwise map on observed genes. Spatial-mean methods prepare their shared base map.",
     )
     parser.add_argument(
         "--max-fit-rows", type=int, default=0,

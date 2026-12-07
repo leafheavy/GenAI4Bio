@@ -860,6 +860,7 @@ class LoadedSourceFlowRun:
     checkpoint: dict[str, Any]
     genes: tuple[str, ...]
     spot_names: tuple[str, ...]
+    spatial_coordinates: np.ndarray | None = None
 
 
 def _fold_record(records: list[dict[str, Any]], fold: int) -> dict[str, Any]:
@@ -984,6 +985,7 @@ def load_source_flow_run(
         checkpoint=checkpoint,
         genes=genes,
         spot_names=tuple(str(value) for value in adata_spatial.obs_names),
+        spatial_coordinates=prepared.coordinates,
     )
 
 

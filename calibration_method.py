@@ -453,6 +453,13 @@ CALIBRATION_METHODS = {
     "spline_v2": SplineCalibrationMethod("shared_rational_quadratic_spline_v2", expand_output=True),
 }
 
+# Spatial averaging uses an existing pointwise map and runs only on completion endpoints.
+SPATIAL_MEAN_BASES = {
+    ("spatial_mean" if name == DEFAULT_CALIBRATION_METHOD else f"spatial_mean_{name}"): name
+    for name in CALIBRATION_METHODS
+}
+CALIBRATION_CHOICES = (*CALIBRATION_METHODS, *SPATIAL_MEAN_BASES)
+
 
 def calibration_filename(filename: str, method: str | None) -> str:
     """Keep the original translation names and qualify other methods before the extension."""

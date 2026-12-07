@@ -421,6 +421,63 @@ class FixedPathVelocityTests(unittest.TestCase):
         self.assertAlmostEqual(scores["half_squared_velocity_gap_reduction"], 0.0, places=7)
 
 
+class SpatialCompletionTests(unittest.TestCase):
+    def test_neighbors_use_only_eligible_rows_and_count_center_once(self) -> None:
+        if __package__:
+            from .flow_path_comparison import _completion_neighborhood
+        else:
+            from flow_path_comparison import _completion_neighborhood
+
+        xy = np.column_stack((np.arange(12, dtype=float), np.zeros(12)))
+        xy[2:6] = xy[3]
+        pool = np.array([10, 9, 8, 7, 6, 5, 4, 3, 2])
+        centers = np.array([3, 9])
+        spots, groups = _completion_neighborhood(xy, pool, centers)
+        np.testing.assert_array_equal(spots[:2], centers)
+        self.assertEqual(len(spots), len(np.unique(spots)))
+        for center, rows in zip(centers, spots[groups]):
+            self.assertEqual(rows[0], center)
+            self.assertEqual(len(np.unique(rows)), 7)
+            self.assertTrue(np.isin(rows, pool).all())
+            distance = np.linalg.norm(xy - xy[center], axis=1)
+            np.testing.assert_allclose(np.sort(distance[rows[1:]]), np.sort(distance[pool[pool != center]])[:6])
+        singleton, group = _completion_neighborhood(xy, centers[:1], centers[:1])
+        np.testing.assert_array_equal(singleton[group], [[3]])
+        with self.assertRaisesRegex(ValueError, "coordinates"):
+            _completion_neighborhood(None, pool, centers)
+
+    def test_average_uses_masked_spot_predictions_in_st_before_clipping(self) -> None:
+        if __package__:
+            from .calibration_method import SharedTranslation
+            from .flow_path_comparison import _completion_neighborhood, _completion_predictions
+        else:
+            from calibration_method import SharedTranslation
+            from flow_path_comparison import _completion_neighborhood, _completion_predictions
+
+        source = SimpleNamespace(
+            target_expression=torch.tensor([[1.0, 0.2], [0.25, 0.8], [-0.5, -0.4]]),
+            observed_mask=torch.tensor([True, False]), missing_mask=torch.tensor([False, True]),
+            genes=("observed", "missing"),
+        )
+        conditions = []
+
+        def trajectory(noise, condition, times):
+            conditions.append(condition[0].tolist())
+            endpoint = torch.stack((condition[:, 0], 3 * condition[:, 0]), dim=1)
+            return torch.stack((noise, endpoint))
+
+        args = SimpleNamespace(fit_samples=1, evaluation_samples=2, batch_size=2, seed=42)
+        sampler = SimpleNamespace(integrate_trajectory=trajectory)
+        xy = np.column_stack((np.arange(3), np.zeros(3)))
+        spots, groups = _completion_neighborhood(xy, np.arange(3), np.array([2, 0]))
+        predictions = _completion_predictions(
+            args, source, sampler, spots, SharedTranslation(0.25), neighborhood=groups,
+        )
+        # Each ST endpoint is 3(x - 0.25) + 0.25. Average (2.5, 0.25, -2.0) before scoring.
+        np.testing.assert_allclose(predictions, [[0.625], [0.625]])
+        np.testing.assert_allclose(conditions, [[-0.75, -1.0], [0.75, -1.0], [0.0, -1.0]])
+
+
 class CompletionIdentityReuseTests(unittest.TestCase):
     def test_completion_reuses_saved_identity_for_legacy_and_current_reports(self) -> None:
         try:
@@ -459,6 +516,7 @@ class CompletionIdentityReuseTests(unittest.TestCase):
                     missing_mask=torch.tensor([False, True]), sampler=None,
                     checkpoint={"preprocessing": metadata["preprocessing"]},
                     target_expression=torch.tensor([[-1.0, -0.6], [0.0, 0.1], [0.9, 0.5]]),
+                    spatial_coordinates=np.column_stack((np.arange(3), np.zeros(3))),
                 )
                 identity = np.array([[0.3], [0.5], [0.7]])
                 calibrated = np.array([[0.2], [0.55], [0.75]])
@@ -501,6 +559,23 @@ class CompletionIdentityReuseTests(unittest.TestCase):
                 self.assertEqual(baseline_path.read_bytes(), snapshot)
                 with self.assertRaisesRegex(ValueError, "identity evaluation differs in seed"):
                     run("multi2", [], *reuse, "--seed", "123")
+
+                if not legacy:
+                    predict = run("spatial_mean_multi2", [identity, calibrated], *reuse)
+                    self.assertEqual(predict.call_count, 2)
+                    report_path = output / "completion_summary_spatial_mean_multi2.json"
+                    spatial_report = json.loads(report_path.read_text(encoding="utf-8"))
+                    self.assertNotIn("source_identity_reused_from", spatial_report)
+                    self.assertEqual(spatial_report["base_calibration_method"], "multi2")
+                    self.assertEqual(spatial_report["spatial_mean"]["neighbors_per_center"], 2)
+                    self.assertTrue((output / "gene_metrics_spatial_mean_multi2.csv").is_file())
+                    self.assertEqual(baseline_path.read_bytes(), snapshot)
+                    spatial_reuse = ("--completion-baseline-method", "spatial_mean_multi2")
+                    run("spatial_mean_multi2", [calibrated], *spatial_reuse).assert_called_once()
+                    spatial_report["spatial_mean"]["neighbor_rows_sha256"] = "different neighbors"
+                    report_path.write_text(json.dumps(spatial_report), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "spatial_mean"):
+                        run("spatial_mean_multi2", [], *spatial_reuse)
 
                 run("multiplication", [], *reuse).assert_not_called()
                 paired = json.loads(baseline_path.read_text(encoding="utf-8"))["paired_source_mmd_vs_identity"]
@@ -560,8 +635,9 @@ class CalibrationRankMetricTests(unittest.TestCase):
                 ) as fit:
                     prepare.main([*args, *target_args, "--max-fit-rows", "512"])
                     _, capped_sc, capped_st, old_sc_val, old_st_val, old_bw = fit.call_args.args
-                    prepare.main([*args, *target_args])
-                    _, sc, st, sc_val, st_val, bw = fit.call_args.args
+                    prepare.main([*args, *target_args, "--calibration_method", "spatial_mean"])
+                    method, sc, st, sc_val, st_val, bw = fit.call_args.args
+                    self.assertEqual(method, "translation")
                     report = json.loads((output / "calibration.json").read_text())
                     self.assertEqual((len(capped_sc), len(capped_st)), (512, 512 if target_args else 1050))
                     self.assertEqual((len(sc), len(st)), (1560, 630 if target_args else 1050))

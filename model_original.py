@@ -15,9 +15,13 @@ import einops
 import numpy as np
 import torch
 import torch.nn as nn
-from sklearn.neighbors import NearestNeighbors
 from timm.models.vision_transformer import Mlp
 from torch.nn import functional as F
+
+if __package__:
+    from .utils import nearest_spatial_rows
+else:
+    from utils import nearest_spatial_rows
 
 
 class Attention2(nn.Module):
@@ -678,10 +682,7 @@ class SpatialGraphSmoothing:
         self.A = self.build_knn_graph(coordinates)
 
     def build_knn_graph(self, coordinates: np.ndarray) -> torch.Tensor:
-        knn = NearestNeighbors(n_neighbors=self.K + 1, metric="euclidean")
-        knn.fit(coordinates)
-        _, indices = knn.kneighbors(coordinates)
-        indices = indices[:, 1:]
+        indices = nearest_spatial_rows(coordinates, self.K + 1, query_coordinates=coordinates)[:, 1:]
         rows: list[int] = []
         cols: list[int] = []
         for index in range(self.N):
