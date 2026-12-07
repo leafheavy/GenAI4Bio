@@ -454,6 +454,7 @@ CALIBRATION_METHODS = {
 }
 
 # Spatial averaging uses an existing pointwise map and runs only on completion endpoints.
+SPATIAL_MEAN_NEIGHBORS = 6
 SPATIAL_MEAN_BASES = {
     ("spatial_mean" if name == DEFAULT_CALIBRATION_METHOD else f"spatial_mean_{name}"): name
     for name in CALIBRATION_METHODS
@@ -495,7 +496,8 @@ def prepared_calibration_method(
     metadata: dict, requested: str | None,
 ) -> tuple[str, CalibrationMethod | SplineCalibrationMethod]:
     name = metadata.get("calibration_method", DEFAULT_CALIBRATION_METHOD)
-    method = CALIBRATION_METHODS.get(name)
+    base_name = SPATIAL_MEAN_BASES.get(name, name)
+    method = CALIBRATION_METHODS.get(base_name)
     if method is None or metadata.get("method") != method.artifact_method:
         raise ValueError(
             f"Unrecognized calibration format {metadata.get('method')!r} for {name!r}. "
@@ -503,6 +505,11 @@ def prepared_calibration_method(
         )
     if requested is not None and requested != name:
         raise ValueError(f"Requested calibration method {requested!r}, but calibration.json contains {name!r}.")
+    if name in SPATIAL_MEAN_BASES and (
+        metadata.get("base_calibration_method") != base_name
+        or metadata.get("spatial_mean") != {"requested_neighbors": SPATIAL_MEAN_NEIGHBORS}
+    ):
+        raise ValueError(f"Invalid spatial averaging metadata for {name!r}.")
     return name, method
 
 

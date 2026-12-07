@@ -536,9 +536,12 @@ class CompletionIdentityReuseTests(unittest.TestCase):
                 run("multiplication", [identity]).assert_called_once()
                 baseline_path = output / "completion_summary_multi.json"
                 baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+                baseline["settings"]["device"] = "cuda:0"
                 if legacy:
                     baseline.pop("source_identity_inputs")
-                    baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
+                else:
+                    baseline["source_identity_inputs"]["device"] = "cuda:0"
+                baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
                 snapshot = baseline_path.read_bytes()
 
                 reuse = ("--completion-baseline-method", "multiplication")
@@ -548,6 +551,8 @@ class CompletionIdentityReuseTests(unittest.TestCase):
                 report_path = output / "completion_summary_multi2.json"
                 report = json.loads(report_path.read_text(encoding="utf-8"))
                 self.assertEqual(report["source_identity_reused_from"], baseline_path.name)
+                self.assertEqual(report["source_identity_inputs"]["device"], "cuda:0")
+                self.assertEqual(report["settings"]["device"], "cpu")
                 self.assertEqual(report["selected_scale"], 1.05)
                 self.assertEqual(report["by_method"][0], baseline["by_method"][0])
                 self.assertGreater(report["paired_source_mmd_vs_identity"]["delta_mse"], 0)
@@ -567,11 +572,21 @@ class CompletionIdentityReuseTests(unittest.TestCase):
                     spatial_report = json.loads(report_path.read_text(encoding="utf-8"))
                     self.assertNotIn("source_identity_reused_from", spatial_report)
                     self.assertEqual(spatial_report["base_calibration_method"], "multi2")
+                    self.assertEqual(spatial_report["calibration_file"], "calibration_multi2.json")
                     self.assertEqual(spatial_report["spatial_mean"]["neighbors_per_center"], 2)
                     self.assertTrue((output / "gene_metrics_spatial_mean_multi2.csv").is_file())
                     self.assertEqual(baseline_path.read_bytes(), snapshot)
                     spatial_reuse = ("--completion-baseline-method", "spatial_mean_multi2")
+                    spatial_file = calibration_dir / "calibration_spatial_mean_multi2.json"
+                    spatial_file.write_text(json.dumps({
+                        **metadata, "calibration_method": "spatial_mean_multi2", "base_calibration_method": "multi2",
+                        "method": "shared_multiplication_ge1.05_v1", "selected_scale": 1.25,
+                        "spatial_mean": {"requested_neighbors": 6},
+                    }), encoding="utf-8")
                     run("spatial_mean_multi2", [calibrated], *spatial_reuse).assert_called_once()
+                    spatial_report = json.loads(report_path.read_text(encoding="utf-8"))
+                    self.assertEqual(spatial_report["calibration_file"], spatial_file.name)
+                    self.assertEqual(spatial_report["selected_scale"], 1.25)
                     spatial_report["spatial_mean"]["neighbor_rows_sha256"] = "different neighbors"
                     report_path.write_text(json.dumps(spatial_report), encoding="utf-8")
                     with self.assertRaisesRegex(ValueError, "spatial_mean"):
@@ -629,16 +644,34 @@ class CalibrationRankMetricTests(unittest.TestCase):
 
             output = root / "prepared"
             args = ["--source-run-dir", str(root / "source"), "--output-dir", str(output)]
+            frozen_translation = {
+                "calibration_method": "translation", "method": "shared_translation_v1", "selected_delta": 0.25,
+            }
             for target_args in ([], ["--target-run-dir", str(root / "target")]):
                 with self.subTest(held_out_st=bool(target_args)), patch.object(
-                    prepare, "freeze_observed_calibration", return_value={}
+                    prepare, "freeze_observed_calibration", return_value=frozen_translation,
                 ) as fit:
                     prepare.main([*args, *target_args, "--max-fit-rows", "512"])
                     _, capped_sc, capped_st, old_sc_val, old_st_val, old_bw = fit.call_args.args
+                    base_file = output / "calibration.json"
+                    snapshot = base_file.read_bytes()
+                    spatial_file = output / "calibration_spatial_mean.json"
+                    prepare.main([*args, *target_args, "--calibration_method", "spatial_mean", "--max-fit-rows", "512"])
+                    fit.assert_called_once()
+                    reused = json.loads(spatial_file.read_text())
+                    self.assertEqual(reused["selected_delta"], frozen_translation["selected_delta"])
+                    self.assertEqual(reused["source_fit_count"], 512)
+
                     prepare.main([*args, *target_args, "--calibration_method", "spatial_mean"])
+                    self.assertEqual(fit.call_count, 2)
                     method, sc, st, sc_val, st_val, bw = fit.call_args.args
                     self.assertEqual(method, "translation")
-                    report = json.loads((output / "calibration.json").read_text())
+                    report = json.loads(spatial_file.read_text())
+                    self.assertEqual(report["calibration_method"], "spatial_mean")
+                    self.assertEqual(report["base_calibration_method"], "translation")
+                    self.assertEqual(report["spatial_mean"], {"requested_neighbors": 6})
+                    self.assertEqual(base_file.read_bytes(), snapshot)
+                    self.assertFalse((output / "source_observed_test_spatial_mean.npy").exists())
                     self.assertEqual((len(capped_sc), len(capped_st)), (512, 512 if target_args else 1050))
                     self.assertEqual((len(sc), len(st)), (1560, 630 if target_args else 1050))
                     self.assertEqual((report["source_fit_count"], report["target_fit_count"]), (len(sc), len(st)))

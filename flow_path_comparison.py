@@ -19,7 +19,7 @@ from tqdm import tqdm
 
 try:
     from .calibration_method import (
-        CALIBRATION_CHOICES, CALIBRATION_METHODS, SPATIAL_MEAN_BASES, CalibrationAdapter,
+        CALIBRATION_CHOICES, CALIBRATION_METHODS, SPATIAL_MEAN_BASES, SPATIAL_MEAN_NEIGHBORS, CalibrationAdapter,
         ObservedCalibrationAdapter, calibration_filename, calibration_outputs, prepared_calibration_method,
     )
     from .random_re_masking import build_masked_condition
@@ -31,7 +31,7 @@ try:
     from .utils import ensure_output_dir, load_json, nearest_spatial_rows, resolve_device, save_json, sha256_file
 except ImportError:
     from calibration_method import (
-        CALIBRATION_CHOICES, CALIBRATION_METHODS, SPATIAL_MEAN_BASES, CalibrationAdapter,
+        CALIBRATION_CHOICES, CALIBRATION_METHODS, SPATIAL_MEAN_BASES, SPATIAL_MEAN_NEIGHBORS, CalibrationAdapter,
         ObservedCalibrationAdapter, calibration_filename, calibration_outputs, prepared_calibration_method,
     )
     from random_re_masking import build_masked_condition
@@ -49,7 +49,6 @@ BASELINE_SETTINGS = (
     "batch_size", "rff_features", "ode_steps", "ridge", "seed",
 )
 COMPLETION_IDENTITY_SETTINGS = ("fold", "fit_samples", "evaluation_samples", "batch_size", "ode_steps", "seed")
-SPATIAL_MEAN_NEIGHBORS = 6
 
 
 @dataclass(frozen=True)
@@ -78,8 +77,13 @@ def _calibration_metadata(
 ):
     root = Path(args.calibration_dir).expanduser()
     requested = getattr(args, "calibration_method", None)
-    if getattr(args, "completion_metrics", False):
-        requested = SPATIAL_MEAN_BASES.get(requested, requested)
+    spatial_base = SPATIAL_MEAN_BASES.get(requested)
+    if (
+        spatial_base and getattr(args, "completion_metrics", False)
+        and not (root / calibration_filename("calibration.json", requested)).is_file()
+    ):
+        # Prior spatial runs read the underlying pointwise calibration directly.
+        requested = spatial_base
     file_method = requested
     if not (root / calibration_filename("calibration.json", file_method)).is_file():
         # Older single-method directories store both files without a suffix.
@@ -106,14 +110,17 @@ def _calibration_metadata(
         or metadata.get("target_test_indices") != np.sort(test_indices).tolist()
     ):
         raise ValueError("Prepared calibration differs from the evaluation dataset, fold or ST spot protocol.")
-    return root / calibration_filename("source_observed_test.npy", file_method), metadata, method_name, method
+    return file_method, metadata, method_name, method
 
 
 def _load_prepared_calibration(
     args: argparse.Namespace, source, test_indices: np.ndarray,
     target_spot_protocol: str = TARGET_HELD_OUT_SPOTS,
 ) -> CalibrationRankEvaluation:
-    array_path, metadata, method_name, method = _calibration_metadata(args, source, test_indices, target_spot_protocol)
+    file_method, metadata, method_name, method = _calibration_metadata(args, source, test_indices, target_spot_protocol)
+    if method_name in SPATIAL_MEAN_BASES:
+        raise ValueError("Use a pointwise calibration for path ranking.")
+    array_path = Path(args.calibration_dir).expanduser() / calibration_filename("source_observed_test.npy", file_method)
     observed = np.load(array_path, allow_pickle=False)
     candidates = {item["name"]: method.read_candidate(item) for item in metadata["candidates"]}
     bandwidth = float(metadata["mmd_bandwidth"])
@@ -1095,7 +1102,7 @@ def _summarize_gene_metrics(scores: pd.DataFrame) -> dict:
 
 def _load_completion_identity(
     args: argparse.Namespace, output: Path, checkpoint: Path, context: dict,
-) -> tuple[float, pd.DataFrame, str]:
+) -> tuple[float, pd.DataFrame, str, str | None]:
     method = args.completion_baseline_method
     summary_path = output / calibration_filename("completion_summary.json", method)
     csv_path = output / calibration_filename("gene_metrics.csv", method)
@@ -1114,11 +1121,14 @@ def _load_completion_identity(
         changed.append("spatial_mean")
     inputs = context["source_identity_inputs"]
     if "source_identity_inputs" in saved:
+        saved_inputs = saved["source_identity_inputs"]
+        saved_device = saved_inputs.get("device")
         changed.extend(
-            name for name, value in inputs.items() if saved["source_identity_inputs"].get(name) != value
+            name for name, value in inputs.items() if name != "device" and saved_inputs.get(name) != value
         )
     else:
         # Older summaries identify the inputs by path but do not include their hashes.
+        saved_device = settings.get("device")
         run_dir = checkpoint.parent.parent
         saved_run = settings.get("source_run_dir")
         if not saved_run or Path(saved_run).expanduser().resolve() != run_dir:
@@ -1129,8 +1139,6 @@ def _load_completion_identity(
             new = getattr(args, name, None) or data_info.get(default)
             if not old or not new or Path(old).expanduser().resolve() != Path(new).expanduser().resolve():
                 changed.append(name)
-        if settings.get("device") not in (args.device, inputs["device"]):
-            changed.append("device")
         if checkpoint.stat().st_mtime_ns > summary_mtime:
             changed.append("source checkpoint is newer than the baseline summary")
     if changed:
@@ -1158,7 +1166,7 @@ def _load_completion_identity(
         raise ValueError(f"Saved source_identity scores in {csv_path} differ from {summary_path}.")
     if summary_path.stat().st_mtime_ns != summary_mtime:
         raise ValueError(f"Completion baseline changed while reading {summary_path}.")
-    return float(mse), scores, summary_path.name
+    return float(mse), scores, summary_path.name, saved_device
 
 
 def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> None:
@@ -1193,7 +1201,7 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
                 target.get("target_spot_protocol", TARGET_HELD_OUT_SPOTS)
                 if target is not None else TARGET_ALL_SPOTS
             )
-            _, metadata, method_name, method = _calibration_metadata(
+            file_method, metadata, method_name, method = _calibration_metadata(
                 args, source, test_indices, target_spot_protocol,
             )
             selected_calibration, selected_parameters = method.read_selected(metadata)
@@ -1235,9 +1243,10 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
                 print(f"{reuse_method} uses different spatial averaging. Computing source_identity for this run.")
                 reuse_method = None
             if reuse_method:
-                identity_mse, identity_scores, reused_identity = _load_completion_identity(
+                identity_mse, identity_scores, reused_identity, identity_device = _load_completion_identity(
                     args, output, checkpoint, identity_context,
                 )
+                identity_context["source_identity_inputs"]["device"] = identity_device
                 print(f"Reusing source_identity from {output / reused_identity}.")
             else:
                 identity_mse, identity_scores = score_prediction(_completion_predictions(
@@ -1270,6 +1279,7 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
         **identity_context,
         "target_spot_protocol": target_spot_protocol,
         "calibration_method": output_method,
+        "calibration_file": calibration_filename("calibration.json", file_method),
         "calibration_artifact_method": metadata["method"],
         **selected_parameters,
         "test_spots": len(test_indices),
@@ -1284,7 +1294,7 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
     if reused_identity is not None:
         summary["source_identity_reused_from"] = reused_identity
     if spatial_base:
-        summary["base_calibration_method"] = method_name
+        summary["base_calibration_method"] = spatial_base
     with calibration_outputs(output, output_method, "gene_metrics.csv", "completion_summary.json") as (csv_path, json_path):
         table.to_csv(csv_path, index=False)
         save_json(summary, json_path)

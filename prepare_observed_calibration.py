@@ -11,18 +11,29 @@ from scipy.spatial.distance import pdist
 
 try:
     from .calibration_method import (
-        CALIBRATION_CHOICES, DEFAULT_CALIBRATION_METHOD, SPATIAL_MEAN_BASES,
-        calibration_outputs, freeze_observed_calibration,
+        CALIBRATION_CHOICES, DEFAULT_CALIBRATION_METHOD, SPATIAL_MEAN_BASES, SPATIAL_MEAN_NEIGHBORS,
+        calibration_filename, calibration_outputs, freeze_observed_calibration, prepared_calibration_method,
     )
     from .calibration_method import SharedTranslation as SharedTranslation
     from .utils import load_json, save_json, sha256_file
 except ImportError:
     from calibration_method import (
-        CALIBRATION_CHOICES, DEFAULT_CALIBRATION_METHOD, SPATIAL_MEAN_BASES,
-        calibration_outputs, freeze_observed_calibration,
+        CALIBRATION_CHOICES, DEFAULT_CALIBRATION_METHOD, SPATIAL_MEAN_BASES, SPATIAL_MEAN_NEIGHBORS,
+        calibration_filename, calibration_outputs, freeze_observed_calibration, prepared_calibration_method,
     )
     from calibration_method import SharedTranslation as SharedTranslation
     from utils import load_json, save_json, sha256_file
+
+
+def _save_spatial_calibration(output: Path, name: str, base: dict) -> Path:
+    with calibration_outputs(output, name, "calibration.json") as (json_path,):
+        save_json({
+            **base,
+            "calibration_method": name,
+            "base_calibration_method": SPATIAL_MEAN_BASES[name],
+            "spatial_mean": {"requested_neighbors": SPATIAL_MEAN_NEIGHBORS},
+        }, json_path)
+    return output
 
 
 def prepare(args: argparse.Namespace) -> Path:
@@ -33,8 +44,10 @@ def prepare(args: argparse.Namespace) -> Path:
         from Dataloader import GENE_LOCAL_PREPROCESSING, read_h5ad, scale_gene_local
         from source_flow import TARGET_ALL_SPOTS, TARGET_HELD_OUT_SPOTS, target_spot_partitions
 
-    method_name = getattr(args, "calibration_method", DEFAULT_CALIBRATION_METHOD)
-    method_name = SPATIAL_MEAN_BASES.get(method_name, method_name)
+    requested = getattr(args, "calibration_method", DEFAULT_CALIBRATION_METHOD)
+    spatial_base = SPATIAL_MEAN_BASES.get(requested)
+    method_name = spatial_base or requested
+    output = Path(args.output_dir).expanduser().resolve()
     source_run = Path(args.source_run_dir).expanduser()
     target_run = Path(args.target_run_dir).expanduser() if args.target_run_dir else None
     source_info = load_json(source_run / "data_info.json")
@@ -95,6 +108,38 @@ def prepare(args: argparse.Namespace) -> Path:
         rng.permutation(sc.n_obs), [heldout_count, 2 * heldout_count]
     )
 
+    # Legacy full-spot fits use the whole ST matrix in row order.
+    target_train_indices = None
+    if not all_target_spots or not np.array_equal(target_train, np.arange(st.n_obs)):
+        target_train_indices = target_train.tolist()
+    metadata = {
+        "fold": args.fold,
+        "preprocessing": GENE_LOCAL_PREPROCESSING,
+        "observed_genes": [gene for gene, keep in zip(genes, mask) if keep],
+        **hashes,
+        "source_test_indices": np.sort(source_test).tolist(),
+        "target_train_indices": target_train_indices,
+        "target_validation_indices": None if all_target_spots else target_validation.tolist(),
+        "target_test_indices": np.sort(target_test).tolist(),
+        "target_spot_protocol": target_spot_protocol,
+        "seed": args.seed,
+        "max_fit_rows": args.max_fit_rows,
+    }
+    if spatial_base:
+        base_path = output / calibration_filename("calibration.json", spatial_base)
+        try:
+            base = load_json(base_path)
+        except FileNotFoundError:
+            base = None
+        if base is not None and all(base.get(key) == value for key, value in metadata.items()):
+            try:
+                _, method = prepared_calibration_method(base, spatial_base)
+                method.read_selected(base)
+            except ValueError:
+                pass  # Refit when the saved base uses an older format.
+            else:
+                return _save_spatial_calibration(output, requested, base)
+
     sample_limit = args.max_fit_rows or 512
 
     def subset(rows: np.ndarray) -> np.ndarray:
@@ -133,24 +178,17 @@ def prepare(args: argparse.Namespace) -> Path:
         method_name, source_fit, target_fit, source_val, target_val, bandwidth,
     )
 
-    output = Path(args.output_dir).expanduser().resolve()
     metadata = {
         **calibration,
-        "fold": args.fold,
-        "preprocessing": GENE_LOCAL_PREPROCESSING,
-        "observed_genes": [gene for gene, keep in zip(genes, mask) if keep],
-        **hashes,
-        "source_test_indices": np.sort(source_test).tolist(),
-        "target_test_indices": np.sort(target_test).tolist(),
-        "target_spot_protocol": target_spot_protocol,
-        "seed": args.seed,
-        "max_fit_rows": args.max_fit_rows,
+        **metadata,
         "source_fit_count": len(source_fit),
         "target_fit_count": len(target_fit),
         "source_validation_count": len(source_val),
         "target_validation_count": len(target_val),
         "mmd_bandwidth": bandwidth,
     }
+    if spatial_base:
+        return _save_spatial_calibration(output, requested, metadata)
     with calibration_outputs(output, method_name, "source_observed_test.npy", "calibration.json") as (array_path, json_path):
         np.save(array_path, observed(sc, np.sort(source_test)).astype(np.float32))
         save_json(metadata, json_path)
@@ -171,7 +209,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--calibration_method", "--calibration-method",
         choices=CALIBRATION_CHOICES, default=DEFAULT_CALIBRATION_METHOD,
-        help="Fit the pointwise map on observed genes. Spatial-mean methods prepare their shared base map.",
+        help="Prepare a pointwise map or a spatial-mean JSON with its frozen base map.",
     )
     parser.add_argument(
         "--max-fit-rows", type=int, default=0,
