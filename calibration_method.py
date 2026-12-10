@@ -241,7 +241,7 @@ class SharedMonotoneSpline:
         return mapped, (derivative * source_velocity).to(source_velocity.dtype)
 
 
-def _source_mmd_terms(mapped: np.ndarray, target: np.ndarray, bandwidth: float) -> float:
+def _source_mmd_terms(mapped: ExpressionArray, target: ExpressionArray, bandwidth: float) -> float:
     try:
         from .metric import rbf_kernel_mean
     except ImportError:
@@ -264,22 +264,30 @@ def _minimize_on_grid(
     return float(result.x if result.success and result.fun < grid_scores[index] else grid[index])
 
 
-def _fit_delta(source: np.ndarray, target: np.ndarray, bandwidth: float) -> float:
+def _fit_delta(source: ExpressionArray, target: ExpressionArray, bandwidth: float) -> float:
     # Translating the source leaves its within-domain kernel unchanged.
     # Score all grid offsets before discarding each block of cross-domain distances.
+    tensor_input = isinstance(source, torch.Tensor)
+    xp = torch if tensor_input else np
     target_sums = target.sum(axis=1)
     rows_per_block = max(1, 512**2 // len(target))
     denominator = 2 * bandwidth**2
 
     def score_offsets(offsets: np.ndarray) -> np.ndarray:
-        totals = np.zeros(len(offsets), dtype=np.float64)
+        deltas = offsets.tolist()
+        totals = source.new_zeros((len(deltas),)) if tensor_input else np.zeros(len(deltas), dtype=np.float64)
         for start in range(0, len(source), rows_per_block):
             rows = source[start:start + rows_per_block]
-            distance_squared = cdist(rows, target, metric="sqeuclidean")
+            distance_squared = (
+                torch.cdist(rows, target).square() if tensor_input
+                else cdist(rows, target, metric="sqeuclidean")
+            )
             cross_term = 2 * (rows.sum(axis=1)[:, None] - target_sums)
-            for index, delta in enumerate(offsets):
+            for index, delta in enumerate(deltas):
                 shifted = distance_squared + delta * (cross_term + source.shape[1] * delta)
-                totals[index] += np.exp(-np.maximum(shifted, 0) / denominator).sum()
+                totals[index] += xp.exp(-xp.clip(shifted, 0, None) / denominator).sum()
+        if tensor_input:
+            totals = totals.cpu().numpy()
         return -totals / (len(source) * len(target))
 
     def objective(delta: float) -> float:
@@ -297,12 +305,12 @@ class CalibrationMethod:
     artifact_method: str
     parameter: str
     adapter: Callable[[float], ObservedCalibrationAdapter]
-    fit_override: Callable[[np.ndarray, np.ndarray, float], float] | None = None
+    fit_override: Callable[[ExpressionArray, ExpressionArray, float], float] | None = None
     from_fit_coordinate: Callable[[float], float] = float
     minimum_coordinate: float | None = None
     identity_coordinate = 0.0
 
-    def fit(self, source: np.ndarray, target: np.ndarray, bandwidth: float) -> float:
+    def fit(self, source: ExpressionArray, target: ExpressionArray, bandwidth: float) -> float:
         if self.fit_override is not None:
             return self.fit_override(source, target, bandwidth)
 
@@ -390,8 +398,8 @@ class SplineCalibrationMethod:
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError("Invalid prepared spline parameters.") from error
 
-    def fit(self, source: np.ndarray, target: np.ndarray, bandwidth: float) -> tuple[float, ...]:
-        source = np.asarray(source, dtype=np.float64)
+    def fit(self, source: ExpressionArray, target: ExpressionArray, bandwidth: float) -> tuple[float, ...]:
+        source = source.to(torch.float64) if isinstance(source, torch.Tensor) else np.asarray(source, dtype=np.float64)
 
         def objective(coordinate: np.ndarray) -> float:
             spline = self.adapter(self.from_fit_coordinate(tuple(coordinate)))
@@ -515,10 +523,10 @@ def prepared_calibration_method(
 
 def freeze_observed_calibration(
     name: str,
-    source_fit: np.ndarray,
-    target_fit: np.ndarray,
-    source_val: np.ndarray,
-    target_val: np.ndarray,
+    source_fit: ExpressionArray,
+    target_fit: ExpressionArray,
+    source_val: ExpressionArray,
+    target_val: ExpressionArray,
     bandwidth: float,
 ) -> dict:
     """Fit on observed genes, select by validation MMD² and record ranking candidates."""
@@ -530,29 +538,30 @@ def freeze_observed_calibration(
     method = CALIBRATION_METHODS[name]
     identity = method.identity_coordinate
     fitted = method.fit(source_fit, target_fit, bandwidth)
-    source_val_tensor = torch.from_numpy(source_val)
-    target_val_tensor = torch.from_numpy(target_val)
+    source_val_tensor = torch.as_tensor(source_val)
+    target_val_tensor = torch.as_tensor(target_val)
 
     @lru_cache(maxsize=None)
     def validation_mmd(coordinate: float | tuple[float, ...]) -> float:
-        if coordinate == identity:
-            mapped = source_val
-        else:
+        mapped = source_val_tensor
+        if coordinate != identity:
             adapter = method.adapter(method.from_fit_coordinate(coordinate))
-            mapped = adapter.forward_condition(source_val_tensor).numpy()
+            mapped = adapter.forward_condition(source_val_tensor)
+        if isinstance(source_val, np.ndarray):
+            mapped = mapped.numpy()
         return fixed_rbf_mmd_squared(mapped, target_val, bandwidth=bandwidth)
 
     selected = min(method.selection_coordinates(fitted), key=validation_mmd)
     candidates = []
     for index, coordinate in method.ranking_coordinates(fitted, selected):
         value = method.from_fit_coordinate(coordinate)
-        inverse = method.adapter(value).inverse_condition(target_val_tensor).numpy()
+        inverse = method.adapter(value).inverse_condition(target_val_tensor)
         candidates.append({
             "name": f"{name}_{index:02d}",
             method.parameter: value,
             "validation_mmd_squared": validation_mmd(coordinate),
-            "validation_inverse_outside_unit_range_fraction": float(
-                np.mean((inverse < -1) | (inverse > 1))
+            "validation_inverse_outside_unit_range_fraction": (
+                torch.count_nonzero((inverse < -1) | (inverse > 1)).item() / inverse.numel()
             ),
         })
 

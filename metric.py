@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Sequence
 import numpy as np
 import pandas as pd
 import scipy.stats as stats
+import torch
 from scipy.spatial.distance import cdist
 from sklearn.metrics import (
     adjusted_mutual_info_score,
@@ -30,32 +31,44 @@ class MetricResult:
     clustering: pd.DataFrame | None = None
 
 
-def rbf_kernel_mean(left: np.ndarray, right: np.ndarray, *, bandwidth: float) -> float:
+def rbf_kernel_mean(
+    left: np.ndarray | torch.Tensor, right: np.ndarray | torch.Tensor, *, bandwidth: float,
+) -> float:
     """Average the Gaussian kernel over all pairs using bounded-memory blocks."""
-    total = 0.0
+    tensor_input = isinstance(left, torch.Tensor)
+    pairwise_distance = torch.cdist if tensor_input else cdist
+    exp = torch.exp if tensor_input else np.exp
+    total = left.new_zeros(()) if tensor_input else 0.0
     block_size = 512
-    for start in range(0, len(left), block_size):
-        for end in range(0, len(right), block_size):
-            distances = cdist(left[start:start + block_size], right[end:end + block_size])
-            with np.errstate(over="ignore"):
-                total += float(np.exp(-0.5 * (distances / bandwidth) ** 2).sum())
-    return total / (len(left) * len(right))
+    with np.errstate(over="ignore"):
+        for start in range(0, len(left), block_size):
+            for end in range(0, len(right), block_size):
+                distances = pairwise_distance(left[start:start + block_size], right[end:end + block_size])
+                total += exp(-0.5 * (distances / bandwidth) ** 2).sum()
+    return float(total) / (len(left) * len(right))
 
 
 def fixed_rbf_mmd_squared(
-    source: np.ndarray, target: np.ndarray, *, bandwidth: float
+    source: np.ndarray | torch.Tensor, target: np.ndarray | torch.Tensor, *, bandwidth: float
 ) -> float:
     """Biased MMD² for one preselected Gaussian bandwidth, including self pairs."""
 
-    source = np.asarray(source, dtype=np.float64)
-    target = np.asarray(target, dtype=np.float64)
+    reference = source if isinstance(source, torch.Tensor) else target
+    if isinstance(reference, torch.Tensor):
+        source = torch.as_tensor(source, dtype=torch.float64, device=reference.device)
+        target = torch.as_tensor(target, dtype=torch.float64, device=reference.device)
+        isfinite = torch.isfinite
+    else:
+        source = np.asarray(source, dtype=np.float64)
+        target = np.asarray(target, dtype=np.float64)
+        isfinite = np.isfinite
     if (
         source.ndim != 2 or target.ndim != 2
-        or source.size == 0 or target.size == 0
+        or min(source.shape) == 0 or min(target.shape) == 0
         or source.shape[1] != target.shape[1]
     ):
         raise ValueError("MMD inputs must be nonempty matrices with the same feature dimension.")
-    if not (np.isfinite(source).all() and np.isfinite(target).all()):
+    if not (isfinite(source).all() and isfinite(target).all()):
         raise ValueError("MMD inputs must be finite.")
     if not np.isfinite(bandwidth) or bandwidth <= 0:
         raise ValueError("MMD bandwidth must be positive and finite.")

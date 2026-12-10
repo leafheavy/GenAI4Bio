@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 
 import numpy as np
@@ -15,14 +16,14 @@ try:
         calibration_filename, calibration_outputs, freeze_observed_calibration, prepared_calibration_method,
     )
     from .calibration_method import SharedTranslation as SharedTranslation
-    from .utils import load_json, save_json, sha256_file
+    from .utils import load_json, resolve_device, save_json, sha256_file
 except ImportError:
     from calibration_method import (
         CALIBRATION_CHOICES, DEFAULT_CALIBRATION_METHOD, SPATIAL_MEAN_BASES, SPATIAL_MEAN_NEIGHBORS,
         calibration_filename, calibration_outputs, freeze_observed_calibration, prepared_calibration_method,
     )
     from calibration_method import SharedTranslation as SharedTranslation
-    from utils import load_json, save_json, sha256_file
+    from utils import load_json, resolve_device, save_json, sha256_file
 
 
 def _save_spatial_calibration(output: Path, name: str, base: dict) -> Path:
@@ -174,6 +175,13 @@ def prepare(args: argparse.Namespace) -> Path:
         if len(target_fit) < len(target_train):
             target_fit = observed(st, np.sort(target_train))
     # Full-spot calibration uses the same ST observations for fitting and selection.
+    device = resolve_device(getattr(args, "device", None) or "cpu")
+    if device.type != "cpu":
+        source_fit = torch.as_tensor(source_fit, device=device)
+        source_val = torch.as_tensor(source_val, device=device)
+        target_fit_tensor = torch.as_tensor(target_fit, device=device)
+        target_val = target_fit_tensor if target_val is target_fit else torch.as_tensor(target_val, device=device)
+        target_fit = target_fit_tensor
     calibration = freeze_observed_calibration(
         method_name, source_fit, target_fit, source_val, target_val, bandwidth,
     )
@@ -206,6 +214,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--sc-path")
     parser.add_argument("--spatial-path")
     parser.add_argument("--output-dir", required=True)
+    parser.add_argument(
+        "--device", default=os.getenv("DEVICE") or "cpu", help="Fitting device (default: $DEVICE or cpu).",
+    )
     parser.add_argument(
         "--calibration_method", "--calibration-method",
         choices=CALIBRATION_CHOICES, default=DEFAULT_CALIBRATION_METHOD,
