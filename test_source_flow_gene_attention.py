@@ -654,7 +654,7 @@ class CompletionAblationTests(unittest.TestCase):
                         "--fit-samples", "1", "--evaluation-samples", "3", "--batch-size", "3", *flags,
                     ])
 
-            evaluate()
+            evaluate("--batch-size", "5")
             standard_paths = [output / name for name in ("completion_summary.json", "gene_metrics.csv")]
             snapshots = [path.read_bytes() for path in standard_paths]
             evaluate("--completion-ablation")
@@ -703,6 +703,12 @@ class CompletionAblationTests(unittest.TestCase):
                     self.assertEqual(reused["paired_completion_ablation"], report["paired_completion_ablation"])
                     self.assertEqual(reused["source_identity_reused_from"], "completion_summary.json")
                     self.assertEqual(reused["source_mmd_reused_from"], "completion_summary.json")
+                    self.assertEqual(reused["settings"]["batch_size"], 3)
+                    self.assertEqual(json.loads(standard_paths[0].read_bytes())["settings"]["batch_size"], 5)
+
+            with self.assertRaisesRegex(ValueError, "differs in batch_size"):
+                evaluate(*reuse_flags, "--batch-size", "2")
+            self.assertEqual(len(calls), 0)
 
             calibration.write_text(json.dumps({**metadata, "selected_delta": 0.0}), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "differs in selected_delta"):

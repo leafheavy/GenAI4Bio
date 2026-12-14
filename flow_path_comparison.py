@@ -50,7 +50,7 @@ BASELINE_SETTINGS = (
     "fold", "max_spots", "num_times", "fit_samples", "evaluation_samples",
     "batch_size", "rff_features", "ode_steps", "ridge", "seed",
 )
-COMPLETION_SAMPLING_SETTINGS = ("fold", "fit_samples", "evaluation_samples", "batch_size", "ode_steps", "seed")
+COMPLETION_SAMPLING_SETTINGS = ("fold", "fit_samples", "evaluation_samples", "ode_steps", "seed")
 
 
 @dataclass(frozen=True)
@@ -1153,6 +1153,14 @@ def _load_completion_source_scores(
     saved = load_json(summary_path)
     settings = saved["settings"]
     changed = [name for name in COMPLETION_SAMPLING_SETTINGS if settings.get(name) != getattr(args, name)]
+    # Completion splits only evaluation draws, so any batch cap at or above their count is equivalent.
+    saved_batch_size = settings.get("batch_size")
+    draws = args.evaluation_samples
+    if (
+        not isinstance(saved_batch_size, int) or isinstance(saved_batch_size, bool) or saved_batch_size < 1
+        or min(saved_batch_size, draws) != min(args.batch_size, draws)
+    ):
+        changed.append("batch_size")
     changed.extend(
         name for name in ("preprocessing", "evaluated_spot_indices", "missing_genes")
         if saved.get(name) != context[name]
