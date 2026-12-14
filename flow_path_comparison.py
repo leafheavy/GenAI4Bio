@@ -51,6 +51,12 @@ BASELINE_SETTINGS = (
     "batch_size", "rff_features", "ode_steps", "ridge", "seed",
 )
 COMPLETION_SAMPLING_SETTINGS = ("fold", "fit_samples", "evaluation_samples", "ode_steps", "seed")
+COMPLETION_BASELINES = ("source_identity", "source_mmd")
+COMPLETION_ABLATION_METHODS = ("source_identity", "source_input_only", "source_output_only", "source_mmd")
+COMPLETION_ABLATION_ARMS = {
+    "input-only": ("source_input_only", "source_mmd"),
+    "output-only": ("source_identity", "source_output_only"),
+}
 
 
 @dataclass(frozen=True)
@@ -588,10 +594,8 @@ def _translation_ablation_predictions(
     args, source, spots, translation: SharedTranslation, *, methods: Sequence[str],
 ) -> dict[str, np.ndarray]:
     predictions = {}
-    for source_method, translated_method, input_calibration in (
-        ("source_identity", "source_output_only", None),
-        ("source_input_only", "source_mmd", translation),
-    ):
+    for arm, input_calibration in (("output-only", None), ("input-only", translation)):
+        source_method, translated_method = COMPLETION_ABLATION_ARMS[arm]
         means = {name: [] for name in (source_method, translated_method) if name in methods}
         if not means:
             continue
@@ -1138,6 +1142,101 @@ def _summarize_gene_metrics(scores: pd.DataFrame) -> dict:
     return summaries
 
 
+def _completion_ablation_methods(arm: str, reuse_baselines: bool) -> tuple[str, ...]:
+    if arm not in COMPLETION_ABLATION_ARMS:
+        return COMPLETION_ABLATION_METHODS
+    methods = COMPLETION_ABLATION_ARMS[arm] + (COMPLETION_BASELINES if reuse_baselines else ())
+    return tuple(name for name in COMPLETION_ABLATION_METHODS if name in methods)
+
+
+def _completion_ablation_filenames(arm: str) -> tuple[str, str]:
+    stem = "input_output_calibration_ablation"
+    if arm in COMPLETION_ABLATION_ARMS:
+        stem += "_" + arm.replace("-", "_")
+    return f"{stem}.csv", f"{stem}.json"
+
+
+def _completion_comparisons(source_scores: Mapping[str, tuple[float, pd.DataFrame]]) -> dict:
+    def compare(candidate: str, reference: str) -> dict:
+        candidate_mse, candidate_scores = source_scores[candidate]
+        reference_mse, reference_scores = source_scores[reference]
+        improvement = candidate_scores - reference_scores
+        improvement[["RMSE", "JS"]] *= -1
+        return {
+            "delta_mse": reference_mse - candidate_mse,
+            "gene_metric_improvement": _summarize_gene_metrics(improvement),
+        }
+
+    comparisons = {}
+    if all(name in source_scores for name in COMPLETION_BASELINES):
+        comparisons["paired_source_mmd_vs_identity"] = compare("source_mmd", "source_identity")
+    ablation = {
+        name: compare(candidate, reference)
+        for name, candidate, reference in (
+            ("input_only_vs_identity", "source_input_only", "source_identity"),
+            ("output_only_vs_identity", "source_output_only", "source_identity"),
+            ("full_vs_input_only", "source_mmd", "source_input_only"),
+            ("full_vs_output_only", "source_mmd", "source_output_only"),
+        )
+        if candidate in source_scores and reference in source_scores
+    }
+    if ablation:
+        comparisons["paired_completion_ablation"] = ablation
+    return comparisons
+
+
+def _completion_sampling_differences(saved: dict, current: dict) -> list[str]:
+    changed = [name for name in COMPLETION_SAMPLING_SETTINGS if saved.get(name) != current.get(name)]
+    # Completion splits only evaluation draws, so any batch cap at or above their count is equivalent.
+    saved_batch_size = saved.get("batch_size")
+    draws = current["evaluation_samples"]
+    if (
+        not isinstance(saved_batch_size, int) or isinstance(saved_batch_size, bool) or saved_batch_size < 1
+        or min(saved_batch_size, draws) != min(current["batch_size"], draws)
+    ):
+        changed.append("batch_size")
+    return changed
+
+
+def _read_completion_scores(
+    csv_path: Path, summary_path: Path, saved: dict, methods: Sequence[str],
+) -> dict[str, tuple[float, pd.DataFrame]]:
+    metrics = ("SPCC", "SSIM", "RMSE", "JS")
+    table = pd.read_csv(
+        csv_path, usecols=["gene", "method", *metrics],
+        dtype={"gene": str, "method": str, **dict.fromkeys(metrics, float)},
+        keep_default_na=False, na_values=dict.fromkeys(metrics, [""]), float_precision="round_trip",
+    )
+    genes = saved["missing_genes"]
+    source_scores = {}
+    for name in methods:
+        rows = [row for row in saved["by_method"] if row["method"] == name]
+        if len(rows) != 1 or rows[0].get("target_seed") is not None:
+            raise ValueError(f"Expected one {name} MSE entry in {summary_path}.")
+        mse = rows[0]["mse"]
+        if type(mse) not in (int, float) or not np.isfinite(mse) or mse < 0:
+            raise ValueError(f"Invalid {name} MSE in {summary_path}.")
+        scores = table.loc[table["method"] == name, ["gene", *metrics]].set_index("gene")
+        if scores.index.has_duplicates or set(scores.index) != set(genes):
+            raise ValueError(f"Saved {name} genes in {csv_path} differ from {summary_path}.")
+        scores = scores.reindex(genes)
+        if np.isinf(scores.to_numpy()).any() or _summarize_gene_metrics(scores) != rows[0]["gene_metrics"]:
+            raise ValueError(f"Saved {name} scores in {csv_path} differ from {summary_path}.")
+        source_scores[name] = (float(mse), scores)
+    return source_scores
+
+
+def _save_completion_metrics(
+    output: Path, method: str, filenames: tuple[str, str], summary: dict, tables: Sequence[pd.DataFrame],
+) -> None:
+    table = pd.concat(tables, ignore_index=True)
+    table["target_seed"] = table["target_seed"].astype("Int64")
+    with calibration_outputs(output, method, *filenames) as (csv_path, json_path):
+        table.to_csv(csv_path, index=False)
+        save_json(summary, json_path)
+    print(f"Gene completion metrics saved to {output / calibration_filename(filenames[-1], method)}.")
+
+
 def _load_completion_source_scores(
     args: argparse.Namespace, output: Path, checkpoint: Path, context: dict, *,
     full_calibration: Mapping[str, object] | None = None,
@@ -1152,15 +1251,7 @@ def _load_completion_source_scores(
     summary_mtime = summary_path.stat().st_mtime_ns
     saved = load_json(summary_path)
     settings = saved["settings"]
-    changed = [name for name in COMPLETION_SAMPLING_SETTINGS if settings.get(name) != getattr(args, name)]
-    # Completion splits only evaluation draws, so any batch cap at or above their count is equivalent.
-    saved_batch_size = settings.get("batch_size")
-    draws = args.evaluation_samples
-    if (
-        not isinstance(saved_batch_size, int) or isinstance(saved_batch_size, bool) or saved_batch_size < 1
-        or min(saved_batch_size, draws) != min(args.batch_size, draws)
-    ):
-        changed.append("batch_size")
+    changed = _completion_sampling_differences(settings, vars(args))
     changed.extend(
         name for name in ("preprocessing", "evaluated_spot_indices", "missing_genes")
         if saved.get(name) != context[name]
@@ -1204,29 +1295,8 @@ def _load_completion_source_scores(
         evaluation = "identity/full evaluation" if full_calibration is not None else "identity evaluation"
         raise ValueError(f"Cannot reuse {summary_path}: {evaluation} differs in {', '.join(changed)}.")
 
-    metrics = ("SPCC", "SSIM", "RMSE", "JS")
-    table = pd.read_csv(
-        csv_path, usecols=["gene", "method", *metrics],
-        dtype={"gene": str, "method": str, **dict.fromkeys(metrics, float)},
-        keep_default_na=False, na_values=dict.fromkeys(metrics, [""]), float_precision="round_trip",
-    )
-    genes = context["missing_genes"]
-    methods = ("source_identity", "source_mmd") if full_calibration is not None else ("source_identity",)
-    source_scores = {}
-    for name in methods:
-        rows = [row for row in saved["by_method"] if row["method"] == name]
-        if len(rows) != 1 or rows[0].get("target_seed") is not None:
-            raise ValueError(f"Expected one {name} MSE entry in {summary_path}.")
-        mse = rows[0]["mse"]
-        if type(mse) not in (int, float) or not np.isfinite(mse) or mse < 0:
-            raise ValueError(f"Invalid {name} MSE in {summary_path}.")
-        scores = table.loc[table["method"] == name, ["gene", *metrics]].set_index("gene")
-        if scores.index.has_duplicates or set(scores.index) != set(genes):
-            raise ValueError(f"Saved {name} genes in {csv_path} differ from the current fold.")
-        scores = scores.reindex(genes)
-        if np.isinf(scores.to_numpy()).any() or _summarize_gene_metrics(scores) != rows[0]["gene_metrics"]:
-            raise ValueError(f"Saved {name} scores in {csv_path} differ from {summary_path}.")
-        source_scores[name] = (float(mse), scores)
+    methods = COMPLETION_BASELINES if full_calibration is not None else ("source_identity",)
+    source_scores = _read_completion_scores(csv_path, summary_path, saved, methods)
     if summary_path.stat().st_mtime_ns != summary_mtime:
         raise ValueError(f"Completion baseline changed while reading {summary_path}.")
     return source_scores, summary_path.name, saved_device
@@ -1245,10 +1315,7 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
     reuse_method = getattr(args, "completion_baseline_method", None)
     spatial_base = SPATIAL_MEAN_BASES.get(requested_method)
     ablation = getattr(args, "completion_ablation", False)
-    source_methods = (
-        ("source_identity", "source_input_only", "source_output_only", "source_mmd")
-        if ablation else ("source_identity", "source_mmd")
-    )
+    source_methods = _completion_ablation_methods(ablation, bool(reuse_method)) if ablation else COMPLETION_BASELINES
 
     def score_prediction(prediction):
         scores = gene_metrics(truth, prediction, genes=genes)
@@ -1263,16 +1330,6 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
             "gene_metrics": _summarize_gene_metrics(scores),
         })
         tables.append(scores.assign(method=method, target_seed=target_seed).reset_index())
-
-    def paired_improvement(candidate, reference):
-        candidate_mse, candidate_scores = source_scores[candidate]
-        reference_mse, reference_scores = source_scores[reference]
-        improvement = candidate_scores - reference_scores
-        improvement[["RMSE", "JS"]] *= -1
-        return {
-            "delta_mse": reference_mse - candidate_mse,
-            "gene_metric_improvement": _summarize_gene_metrics(improvement),
-        }
 
     for source, sampler, target, test_indices, _, seed in _load_pairs(args, device):
         if not reports:
@@ -1361,7 +1418,7 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
             for name in source_methods:
                 record(name, *source_scores[name])
 
-        if sampler is not None:
+        if sampler is not None and ablation not in COMPLETION_ABLATION_ARMS:
             prediction = _completion_predictions(
                 args, source, sampler, inference_spots, neighborhood=neighborhood,
                 progress_label=f"Fold {args.fold}, target_supervised seed {seed}",
@@ -1369,8 +1426,6 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
             record("target_supervised", *score_prediction(prediction), target_seed=seed)
         del sampler, target
 
-    table = pd.concat(tables, ignore_index=True)
-    table["target_seed"] = table["target_seed"].astype("Int64")
     summary = {
         "settings": vars(args),
         **identity_context,
@@ -1379,30 +1434,80 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
         "evaluated_spots": len(spots),
         "endpoint_evaluation_draws": args.evaluation_samples,
         "by_method": reports,
-        "paired_source_mmd_vs_identity": paired_improvement("source_mmd", "source_identity"),
+        **_completion_comparisons(source_scores),
     }
     if ablation:
         summary["ablation_device"] = str(source.target_expression.device)
-        summary["paired_completion_ablation"] = {
-            "input_only_vs_identity": paired_improvement("source_input_only", "source_identity"),
-            "output_only_vs_identity": paired_improvement("source_output_only", "source_identity"),
-            "full_vs_input_only": paired_improvement("source_mmd", "source_input_only"),
-            "full_vs_output_only": paired_improvement("source_mmd", "source_output_only"),
-        }
     if reused_summary is not None:
         summary["source_identity_reused_from"] = reused_summary
         if ablation:
             summary["source_mmd_reused_from"] = reused_summary
     if spatial_base:
         summary["base_calibration_method"] = spatial_base
-    filenames = (
-        ("input_output_calibration_ablation.csv", "input_output_calibration_ablation.json")
-        if ablation else ("gene_metrics.csv", "completion_summary.json")
-    )
-    with calibration_outputs(output, output_method, *filenames) as (csv_path, json_path):
-        table.to_csv(csv_path, index=False)
-        save_json(summary, json_path)
-    print(f"Gene completion metrics saved to {output}.")
+    filenames = _completion_ablation_filenames(ablation) if ablation else ("gene_metrics.csv", "completion_summary.json")
+    _save_completion_metrics(output, output_method, filenames, summary, tables)
+
+
+def _merge_completion_ablation(output: Path) -> None:
+    """Combine the two completed source ablations without loading a flow or drawing noise."""
+    reports = {}
+    scores = {}
+    input_files = {}
+    for arm in COMPLETION_ABLATION_ARMS:
+        csv_name, json_name = _completion_ablation_filenames(arm)
+        csv_path, summary_path = output / csv_name, output / json_name
+        if not (summary_path.is_file() and csv_path.is_file()):
+            raise FileNotFoundError(f"Ablation merge requires {summary_path} and {csv_path}.")
+        summary_mtime = summary_path.stat().st_mtime_ns
+        report = load_json(summary_path)
+        methods = _completion_ablation_methods(arm, bool(report.get("source_identity_reused_from")))
+        if (
+            report["settings"].get("completion_ablation") != arm
+            or {row["method"] for row in report["by_method"]} != set(methods)
+        ):
+            raise ValueError(f"Unexpected methods or ablation mode in {summary_path}.")
+        scores[arm] = _read_completion_scores(csv_path, summary_path, report, methods)
+        reports[arm] = report
+        input_files[summary_path] = summary_mtime
+
+    input_report, output_report = reports["input-only"], reports["output-only"]
+    changed = _completion_sampling_differences(input_report["settings"], output_report["settings"])
+    changed.extend(name for name in (
+        "preprocessing", "target_spot_protocol", "evaluated_spot_indices", "missing_genes",
+        "calibration_method", "calibration_artifact_method", "selected_delta",
+        "source_identity_reused_from", "source_mmd_reused_from",
+    ) if input_report.get(name) != output_report.get(name))
+    changed.extend(name for name in ("checkpoint_sha256", "sc_sha256", "spatial_sha256") if (
+        input_report["source_identity_inputs"][name] != output_report["source_identity_inputs"][name]
+    ))
+    input_scores, output_scores = scores["input-only"], scores["output-only"]
+    for name in COMPLETION_BASELINES:
+        if name in input_scores and name in output_scores:
+            input_mse, input_genes = input_scores[name]
+            output_mse, output_genes = output_scores[name]
+            if input_mse != output_mse or not input_genes.equals(output_genes):
+                changed.append(name)
+    if changed:
+        raise ValueError(f"Cannot merge ablations in {output}: evaluations differ in {', '.join(changed)}.")
+    if any(path.stat().st_mtime_ns != mtime for path, mtime in input_files.items()):
+        raise ValueError(f"An ablation report in {output} changed while reading it.")
+
+    source_scores = input_scores | output_scores
+    entries = {row["method"]: row for report in reports.values() for row in report["by_method"]}
+    summary = {
+        **output_report,
+        "settings": output_report["settings"] | {"completion_ablation": "merge", "device": None},
+        "by_method": [entries[name] for name in COMPLETION_ABLATION_METHODS],
+        "ablation_devices": {arm: report["ablation_device"] for arm, report in reports.items()},
+        "ablation_source_reports": {arm: _completion_ablation_filenames(arm)[-1] for arm in reports},
+        **_completion_comparisons(source_scores),
+    }
+    summary.pop("ablation_device")
+    tables = [
+        source_scores[name][1].assign(method=name, target_seed=None).reset_index()
+        for name in COMPLETION_ABLATION_METHODS
+    ]
+    _save_completion_metrics(output, "translation", _completion_ablation_filenames("both"), summary, tables)
 
 
 def run_comparison(
@@ -1604,8 +1709,9 @@ def main(
         help="Score held-out genes for the identity source, validation-selected calibration, and each target flow.",
     )
     parser.add_argument(
-        "--completion-ablation", action="store_true",
-        help="Add input-only and output-only translation to --completion-metrics using the frozen shift.",
+        "--completion-ablation", nargs="?", const="both", default=False,
+        choices=("both", *COMPLETION_ABLATION_ARMS, "merge"),
+        help="Score both translation ablations or one arm. 'merge' combines saved arms in --output-dir.",
     )
     parser.add_argument(
         "--completion-baseline-method", choices=CALIBRATION_CHOICES,
@@ -1650,6 +1756,11 @@ def main(
     parser.add_argument("--seed", type=int, default=1202)
     parser.add_argument("--allow-failed-performance", action="store_true", help="Allow diagnostic use of completed checkpoints below their validation thresholds.")
     args = parser.parse_args(argv)
+    if args.completion_ablation == "merge":
+        if not args.output_dir:
+            parser.error("--completion-ablation merge requires --output-dir.")
+        _merge_completion_ablation(Path(args.output_dir).expanduser().resolve())
+        return
     if args.calibration_method in SPATIAL_MEAN_BASES and not args.completion_metrics:
         parser.error("Spatial averaging applies to --completion-metrics. For path ranking, select its pointwise base map.")
     if args.completion_baseline_method and not args.completion_metrics:

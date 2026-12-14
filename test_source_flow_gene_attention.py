@@ -706,6 +706,48 @@ class CompletionAblationTests(unittest.TestCase):
                     self.assertEqual(reused["settings"]["batch_size"], 3)
                     self.assertEqual(json.loads(standard_paths[0].read_bytes())["settings"]["batch_size"], 5)
 
+            def merge():
+                with patch.object(flow, "resolve_device", side_effect=AssertionError("Merge needs no inference device")):
+                    flow.main(["--completion-ablation", "merge", "--output-dir", str(output)])
+
+            for reuse in (True, False):
+                with self.subTest(split_run_reuses_baselines=reuse):
+                    combined = summary_path.read_bytes()
+                    for arm, method, expected_calls in (
+                        ("input-only", "source_input_only", input_calls),
+                        ("output-only", "source_output_only", identity_calls),
+                    ):
+                        flags = reuse_flags[1:] if reuse else ()
+                        with patch.object(metric, "gene_metrics", wraps=metric.gene_metrics) as score:
+                            evaluate("--completion-ablation", arm, *flags)
+                        self.assertEqual(score.call_count, 1 if reuse else 2)
+                        self.assertEqual(len(calls), len(spots))
+                        for actual, expected in zip(calls, expected_calls):
+                            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                        stem = "input_output_calibration_ablation_" + arm.replace("-", "_")
+                        saved = json.loads((output / f"{stem}.json").read_bytes())
+                        arm_methods = [row["method"] for row in saved["by_method"]]
+                        expected_methods = {method, "source_mmd" if arm == "input-only" else "source_identity"}
+                        if reuse:
+                            expected_methods.update(("source_identity", "source_mmd"))
+                        self.assertEqual(set(arm_methods), expected_methods)
+                        self.assertEqual(pd.read_csv(output / f"{stem}.csv")["method"].tolist(), arm_methods)
+                        self.assertEqual(summary_path.read_bytes(), combined)
+
+                    merge()
+                    merged = json.loads(summary_path.read_bytes())
+                    self.assertEqual(merged["by_method"], report["by_method"])
+                    self.assertEqual(merged["paired_completion_ablation"], report["paired_completion_ablation"])
+                    self.assertEqual(merged["ablation_devices"], {"input-only": "cpu", "output-only": "cpu"})
+                    pd.testing.assert_frame_equal(pd.read_csv(output / "input_output_calibration_ablation.csv"), table)
+
+            output_only_path = output / "input_output_calibration_ablation_output_only.json"
+            changed_report = json.loads(output_only_path.read_bytes())
+            changed_report["settings"]["seed"] += 1
+            output_only_path.write_text(json.dumps(changed_report), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Cannot merge ablations.*seed"):
+                merge()
+
             with self.assertRaisesRegex(ValueError, "differs in batch_size"):
                 evaluate(*reuse_flags, "--batch-size", "2")
             self.assertEqual(len(calls), 0)
