@@ -604,9 +604,10 @@ class CompletionIdentityReuseTests(unittest.TestCase):
 class CompletionAblationTests(unittest.TestCase):
     def test_translation_ablation_reuses_draws_and_shifts_before_clipping(self) -> None:
         try:
-            from . import flow_path_comparison as flow
+            from . import flow_path_comparison as flow, metric
         except ImportError:
             import flow_path_comparison as flow
+            import metric
 
         calls = []
 
@@ -632,7 +633,9 @@ class CompletionAblationTests(unittest.TestCase):
             checkpoint.parent.mkdir(parents=True)
             checkpoint.write_bytes(b"source weights")
             hashes = {"sc_sha256": "sc", "spatial_sha256": "st"}
-            (source_dir / "data_info.json").write_text(json.dumps(hashes), encoding="utf-8")
+            (source_dir / "data_info.json").write_text(json.dumps({
+                **hashes, "sc_h5ad": str(root / "sc.h5ad"), "spatial_h5ad": str(root / "st.h5ad"),
+            }), encoding="utf-8")
             calibration = root / "calibration.json"
             metadata = {
                 **hashes, "fold": 1, "observed_genes": ["observed"], "preprocessing": preprocessing,
@@ -662,13 +665,13 @@ class CompletionAblationTests(unittest.TestCase):
                 torch.testing.assert_close(condition[0], torch.tensor([expression[spot, 0], -1.0]))
                 torch.testing.assert_close(input_condition[0], condition[0] - torch.tensor([delta, 0.0]))
 
-            summary_path = output / "completion_summary_ablation.json"
+            summary_path = output / "input_output_calibration_ablation.json"
             report = json.loads(summary_path.read_text(encoding="utf-8"))
             methods = [row["method"] for row in report["by_method"]]
             self.assertEqual(methods, ["source_identity", "source_input_only", "source_output_only", "source_mmd"])
             standard = json.loads(snapshots[0])
             self.assertEqual([report["by_method"][0], report["by_method"][-1]], standard["by_method"])
-            table = pd.read_csv(output / "gene_metrics_ablation.csv")
+            table = pd.read_csv(output / "input_output_calibration_ablation.csv")
             self.assertEqual(table["method"].tolist(), methods)
             self.assertEqual([path.read_bytes() for path in standard_paths], snapshots)
 
@@ -684,11 +687,34 @@ class CompletionAblationTests(unittest.TestCase):
                 report["by_method"][2]["mse"] - report["by_method"][3]["mse"],
             )
 
+            reuse_flags = ("--completion-ablation", "--completion-baseline-method", "translation")
+            for legacy in (False, True):
+                with self.subTest(legacy=legacy):
+                    if legacy:
+                        for key in ("source_identity_inputs", "calibration_method", "calibration_artifact_method"):
+                            standard.pop(key)
+                        standard_paths[0].write_text(json.dumps(standard), encoding="utf-8")
+                    with patch.object(metric, "gene_metrics", wraps=metric.gene_metrics) as score:
+                        evaluate(*reuse_flags)
+                    self.assertEqual(score.call_count, 2)
+                    self.assertEqual(len(calls), 2 * len(spots))
+                    reused = json.loads(summary_path.read_text(encoding="utf-8"))
+                    self.assertEqual(reused["by_method"], report["by_method"])
+                    self.assertEqual(reused["paired_completion_ablation"], report["paired_completion_ablation"])
+                    self.assertEqual(reused["source_identity_reused_from"], "completion_summary.json")
+                    self.assertEqual(reused["source_mmd_reused_from"], "completion_summary.json")
+
             calibration.write_text(json.dumps({**metadata, "selected_delta": 0.0}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "differs in selected_delta"):
+                evaluate(*reuse_flags)
+            self.assertEqual(len(calls), 0)
             evaluate("--completion-ablation")
             self.assertEqual(len(calls), len(spots))
             report = json.loads(summary_path.read_text(encoding="utf-8"))
             self.assertEqual([row["mse"] for row in report["by_method"]], [report["by_method"][0]["mse"]] * 4)
+            evaluate()
+            evaluate(*reuse_flags)
+            self.assertEqual(len(calls), 0)
 
 
 class CalibrationRankMetricTests(unittest.TestCase):
