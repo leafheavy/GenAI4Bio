@@ -601,6 +601,96 @@ class CompletionIdentityReuseTests(unittest.TestCase):
                         run("multi2", [], *reuse)
 
 
+class CompletionAblationTests(unittest.TestCase):
+    def test_translation_ablation_reuses_draws_and_shifts_before_clipping(self) -> None:
+        try:
+            from . import flow_path_comparison as flow
+        except ImportError:
+            import flow_path_comparison as flow
+
+        calls = []
+
+        def trajectory(noise, condition, _times):
+            calls.append((noise.clone(), condition.clone()))
+            endpoint = torch.stack((noise[:, 0], 2 * condition[:, 0] + noise[:, 1] / 8), dim=1)
+            return torch.stack((noise, endpoint))
+
+        expression = torch.tensor([[-0.6, -0.8], [0.2, 0.2], [0.55, 0.4]])
+        preprocessing = "gene_local_log1p_v1"
+        source = SimpleNamespace(
+            genes=("observed", "missing"), target_expression=expression,
+            observed_mask=torch.tensor([True, False]), missing_mask=torch.tensor([False, True]),
+            sampler=SimpleNamespace(integrate_trajectory=trajectory), checkpoint={"preprocessing": preprocessing},
+        )
+        spots = np.arange(len(expression))
+        delta = 0.5
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkpoint = root / "source" / "checkpoints" / "fold_01.pt"
+            source_dir = checkpoint.parent.parent
+            output = root / "completion"
+            checkpoint.parent.mkdir(parents=True)
+            checkpoint.write_bytes(b"source weights")
+            hashes = {"sc_sha256": "sc", "spatial_sha256": "st"}
+            (source_dir / "data_info.json").write_text(json.dumps(hashes), encoding="utf-8")
+            calibration = root / "calibration.json"
+            metadata = {
+                **hashes, "fold": 1, "observed_genes": ["observed"], "preprocessing": preprocessing,
+                "method": "shared_translation_v1", "selected_delta": delta,
+                "target_spot_protocol": "all_spots", "target_test_indices": spots.tolist(),
+            }
+            calibration.write_text(json.dumps(metadata), encoding="utf-8")
+
+            def evaluate(*flags):
+                calls.clear()
+                pairs = iter([(source, None, None, spots, None, None)])
+                with patch.object(flow, "_load_pairs", return_value=pairs):
+                    flow.main([
+                        "--source-run-dir", str(source_dir), "--calibration-dir", str(root),
+                        "--output-dir", str(output), "--device", "cpu", "--completion-metrics",
+                        "--fit-samples", "1", "--evaluation-samples", "3", "--batch-size", "3", *flags,
+                    ])
+
+            evaluate()
+            standard_paths = [output / name for name in ("completion_summary.json", "gene_metrics.csv")]
+            snapshots = [path.read_bytes() for path in standard_paths]
+            evaluate("--completion-ablation")
+            self.assertEqual(len(calls), 2 * len(spots))
+            identity_calls, input_calls = calls[:len(spots)], calls[len(spots):]
+            for spot, ((noise, condition), (input_noise, input_condition)) in enumerate(zip(identity_calls, input_calls)):
+                torch.testing.assert_close(noise, input_noise, rtol=0, atol=0)
+                torch.testing.assert_close(condition[0], torch.tensor([expression[spot, 0], -1.0]))
+                torch.testing.assert_close(input_condition[0], condition[0] - torch.tensor([delta, 0.0]))
+
+            summary_path = output / "completion_summary_ablation.json"
+            report = json.loads(summary_path.read_text(encoding="utf-8"))
+            methods = [row["method"] for row in report["by_method"]]
+            self.assertEqual(methods, ["source_identity", "source_input_only", "source_output_only", "source_mmd"])
+            standard = json.loads(snapshots[0])
+            self.assertEqual([report["by_method"][0], report["by_method"][-1]], standard["by_method"])
+            table = pd.read_csv(output / "gene_metrics_ablation.csv")
+            self.assertEqual(table["method"].tolist(), methods)
+            self.assertEqual([path.read_bytes() for path in standard_paths], snapshots)
+
+            noise_means = np.array([noise[:, 1].mean() for noise, _ in identity_calls])
+            unshifted = 2 * expression[:, 0].numpy() + noise_means / 8
+            truth = (expression[:, 1].numpy() + 1) / 2
+            expected_endpoints = (unshifted, unshifted - 2 * delta, unshifted + delta, unshifted - delta)
+            for row, raw in zip(report["by_method"], expected_endpoints):
+                expected = np.clip((raw + 1) / 2, 0, 1)
+                self.assertAlmostEqual(row["mse"], float(np.mean((expected - truth) ** 2)), places=7)
+            self.assertAlmostEqual(
+                report["paired_completion_ablation"]["full_vs_output_only"]["delta_mse"],
+                report["by_method"][2]["mse"] - report["by_method"][3]["mse"],
+            )
+
+            calibration.write_text(json.dumps({**metadata, "selected_delta": 0.0}), encoding="utf-8")
+            evaluate("--completion-ablation")
+            self.assertEqual(len(calls), len(spots))
+            report = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertEqual([row["mse"] for row in report["by_method"]], [report["by_method"][0]["mse"]] * 4)
+
+
 class CalibrationRankMetricTests(unittest.TestCase):
     def test_translation_fit_with_unequal_row_counts_across_blocks(self) -> None:
         source = np.random.default_rng(42).uniform(-0.6, 0.6, size=(400, 3))

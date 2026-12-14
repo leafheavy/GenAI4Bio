@@ -7,7 +7,7 @@ import hashlib
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Iterator, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -20,7 +20,8 @@ from tqdm import tqdm
 try:
     from .calibration_method import (
         CALIBRATION_CHOICES, CALIBRATION_METHODS, SPATIAL_MEAN_BASES, SPATIAL_MEAN_NEIGHBORS, CalibrationAdapter,
-        ObservedCalibrationAdapter, calibration_filename, calibration_outputs, prepared_calibration_method,
+        ObservedCalibrationAdapter, SharedTranslation, calibration_filename, calibration_outputs,
+        prepared_calibration_method,
     )
     from .random_re_masking import build_masked_condition
     from .source_flow import (
@@ -32,7 +33,8 @@ try:
 except ImportError:
     from calibration_method import (
         CALIBRATION_CHOICES, CALIBRATION_METHODS, SPATIAL_MEAN_BASES, SPATIAL_MEAN_NEIGHBORS, CalibrationAdapter,
-        ObservedCalibrationAdapter, calibration_filename, calibration_outputs, prepared_calibration_method,
+        ObservedCalibrationAdapter, SharedTranslation, calibration_filename, calibration_outputs,
+        prepared_calibration_method,
     )
     from random_re_masking import build_masked_condition
     from source_flow import (
@@ -240,8 +242,9 @@ def _path_samples(
     *,
     calibration: CalibrationAdapter | None = None,
     include_endpoint: bool = False,
+    calibrate_output: bool = True,
 ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Sample missing-gene paths or just the endpoint with an empty time grid."""
+    """Sample missing-gene paths and keep any returned endpoints in the sampler's dtype."""
     if calibration is not None:
         observed = ~missing
         target_observed = condition[observed]
@@ -268,7 +271,7 @@ def _path_samples(
             velocity[index] = sampler.vector_field(state, state.new_tensor(time), batch_condition)[:, missing]
         if not include_endpoint:
             path = path[:len(times)]
-        if calibration is not None:
+        if calibration is not None and calibrate_output:
             # The sampler evolves the full state, but the compared path lives
             # on the conditional fibre with the observed coordinates fixed.
             source_state = path.reshape(-1, path.shape[-1]).clone()
@@ -298,7 +301,7 @@ def _path_samples(
         raise FloatingPointError("A flow produced nonfinite trajectory states or velocities.")
     if not include_endpoint:
         return state_array, velocity_array
-    endpoint_array = np.concatenate(endpoints).astype(np.float64)
+    endpoint_array = np.concatenate(endpoints)
     if not np.isfinite(endpoint_array).all():
         raise FloatingPointError("A flow produced nonfinite endpoint states.")
     return state_array, velocity_array, endpoint_array
@@ -528,7 +531,7 @@ def _unit_expression(values: np.ndarray) -> np.ndarray:
 
 
 def _endpoint_mse(samples: np.ndarray, truth: np.ndarray, fit_samples: int) -> float:
-    prediction = _unit_expression(samples[fit_samples:].mean(axis=0))
+    prediction = _unit_expression(samples[fit_samples:].mean(axis=0, dtype=np.float64))
     return float(np.mean((prediction - truth) ** 2))
 
 
@@ -553,12 +556,11 @@ def _completion_neighborhood(
     return inference_spots, positions[members]
 
 
-def _completion_predictions(
-    args, source, sampler, spots, calibration=None, *, progress_label: str = "Completion",
-    neighborhood: np.ndarray | None = None,
-) -> np.ndarray:
+def _completion_endpoints(
+    args, source, sampler, spots, calibration=None, *, progress_label: str,
+    calibrate_output: bool = True,
+) -> Iterator[np.ndarray]:
     missing = source.missing_mask.to(source.target_expression.device)
-    predictions = []
     for _, condition, noise in tqdm(
         _spot_inputs(args, source, spots), total=len(spots),
         desc=progress_label, unit="spot", dynamic_ncols=True,
@@ -566,13 +568,45 @@ def _completion_predictions(
         # Replay the same draws scored by the path experiment, skipping the fit draws.
         _, _, endpoints = _path_samples(
             sampler, condition, missing, noise[args.fit_samples:], (), args.batch_size,
-            calibration=calibration, include_endpoint=True,
+            calibration=calibration, include_endpoint=True, calibrate_output=calibrate_output,
         )
-        predictions.append(endpoints.mean(axis=0))
-    means = np.stack(predictions)
+        yield endpoints
+
+
+def _completion_predictions(
+    args, source, sampler, spots, calibration=None, *, progress_label: str = "Completion",
+    neighborhood: np.ndarray | None = None,
+) -> np.ndarray:
+    endpoints = _completion_endpoints(args, source, sampler, spots, calibration, progress_label=progress_label)
+    means = np.stack([draws.mean(axis=0, dtype=np.float64) for draws in endpoints])
     if neighborhood is not None:
         means = means[neighborhood].mean(axis=1)
     return _unit_expression(means)
+
+
+def _translation_ablation_predictions(
+    args, source, spots, translation: SharedTranslation,
+) -> dict[str, np.ndarray]:
+    predictions = {}
+    for source_method, translated_method, input_calibration in (
+        ("source_identity", "source_output_only", None),
+        ("source_input_only", "source_mmd", translation),
+    ):
+        # Each pass replays the same noise and shares its ODE endpoints across both arms.
+        endpoints = _completion_endpoints(
+            args, source, source.sampler, spots, input_calibration,
+            progress_label=f"Fold {args.fold}, {source_method} and {translated_method}", calibrate_output=False,
+        )
+        original_means, translated_means = [], []
+        for draws in endpoints:
+            translated = translation.forward_condition(draws)
+            if not np.isfinite(translated).all():
+                raise FloatingPointError("Translation produced nonfinite endpoint states.")
+            original_means.append(draws.mean(axis=0, dtype=np.float64))
+            translated_means.append(translated.mean(axis=0, dtype=np.float64))
+        predictions[source_method] = _unit_expression(np.stack(original_means))
+        predictions[translated_method] = _unit_expression(np.stack(translated_means))
+    return predictions
 
 
 def _compare_seed(
@@ -1180,6 +1214,11 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
     reused_identity = None
     requested_method = getattr(args, "calibration_method", None)
     spatial_base = SPATIAL_MEAN_BASES.get(requested_method)
+    ablation = getattr(args, "completion_ablation", False)
+    source_methods = (
+        ("source_identity", "source_input_only", "source_output_only", "source_mmd")
+        if ablation else ("source_identity", "source_mmd")
+    )
 
     def score_prediction(prediction):
         scores = gene_metrics(truth, prediction, genes=genes)
@@ -1195,6 +1234,16 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
         })
         tables.append(scores.assign(method=method, target_seed=target_seed).reset_index())
 
+    def paired_improvement(candidate, reference):
+        candidate_mse, candidate_scores = source_scores[candidate]
+        reference_mse, reference_scores = source_scores[reference]
+        improvement = candidate_scores - reference_scores
+        improvement[["RMSE", "JS"]] *= -1
+        return {
+            "delta_mse": reference_mse - candidate_mse,
+            "gene_metric_improvement": _summarize_gene_metrics(improvement),
+        }
+
     for source, sampler, target, test_indices, _, seed in _load_pairs(args, device):
         if not reports:
             target_spot_protocol = (
@@ -1204,6 +1253,8 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
             file_method, metadata, method_name, method = _calibration_metadata(
                 args, source, test_indices, target_spot_protocol,
             )
+            if ablation and method_name != "translation":
+                raise ValueError("Completion ablation requires a prepared translation calibration.")
             selected_calibration, selected_parameters = method.read_selected(metadata)
             output_method = requested_method if spatial_base else method_name
             output = Path(args.output_dir).expanduser().resolve()
@@ -1238,31 +1289,34 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
                     "inferred_spots": len(inference_spots),
                     "neighbor_rows_sha256": hashlib.sha256(neighbor_rows.tobytes()).hexdigest(),
                 }
-            reuse_method = getattr(args, "completion_baseline_method", None)
-            if reuse_method and (reuse_method in SPATIAL_MEAN_BASES) != bool(spatial_base):
-                print(f"{reuse_method} uses different spatial averaging. Computing source_identity for this run.")
-                reuse_method = None
-            if reuse_method:
-                identity_mse, identity_scores, reused_identity, identity_device = _load_completion_identity(
-                    args, output, checkpoint, identity_context,
-                )
-                identity_context["source_identity_inputs"]["device"] = identity_device
-                print(f"Reusing source_identity from {output / reused_identity}.")
+            if ablation and selected_calibration is not None:
+                predictions = _translation_ablation_predictions(args, source, spots, selected_calibration)
+                source_scores = {name: score_prediction(predictions[name]) for name in source_methods}
             else:
-                identity_mse, identity_scores = score_prediction(_completion_predictions(
-                    args, source, source.sampler, inference_spots, neighborhood=neighborhood,
-                    progress_label=f"Fold {args.fold}, source_identity",
-                ))
-            calibrated_mse, calibrated_scores = identity_mse, identity_scores
-            if selected_calibration is not None:
-                calibrated_mse, calibrated_scores = score_prediction(_completion_predictions(
-                    args, source, source.sampler, inference_spots, selected_calibration, neighborhood=neighborhood,
-                    progress_label=f"Fold {args.fold}, source_mmd",
-                ))
-            record("source_identity", identity_mse, identity_scores)
-            record("source_mmd", calibrated_mse, calibrated_scores)
-            paired = calibrated_scores - identity_scores
-            paired[["RMSE", "JS"]] *= -1
+                reuse_method = None if ablation else getattr(args, "completion_baseline_method", None)
+                if reuse_method and (reuse_method in SPATIAL_MEAN_BASES) != bool(spatial_base):
+                    print(f"{reuse_method} uses different spatial averaging. Computing source_identity for this run.")
+                    reuse_method = None
+                if reuse_method:
+                    identity_mse, identity_scores, reused_identity, identity_device = _load_completion_identity(
+                        args, output, checkpoint, identity_context,
+                    )
+                    identity = identity_mse, identity_scores
+                    identity_context["source_identity_inputs"]["device"] = identity_device
+                    print(f"Reusing source_identity from {output / reused_identity}.")
+                else:
+                    identity = score_prediction(_completion_predictions(
+                        args, source, source.sampler, inference_spots, neighborhood=neighborhood,
+                        progress_label=f"Fold {args.fold}, source_identity",
+                    ))
+                source_scores = dict.fromkeys(source_methods, identity)
+                if selected_calibration is not None:
+                    source_scores["source_mmd"] = score_prediction(_completion_predictions(
+                        args, source, source.sampler, inference_spots, selected_calibration, neighborhood=neighborhood,
+                        progress_label=f"Fold {args.fold}, source_mmd",
+                    ))
+            for name, (mse, scores) in source_scores.items():
+                record(name, mse, scores)
 
         if sampler is not None:
             prediction = _completion_predictions(
@@ -1286,16 +1340,23 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
         "evaluated_spots": len(spots),
         "endpoint_evaluation_draws": args.evaluation_samples,
         "by_method": reports,
-        "paired_source_mmd_vs_identity": {
-            "delta_mse": reports[0]["mse"] - reports[1]["mse"],
-            "gene_metric_improvement": _summarize_gene_metrics(paired),
-        },
+        "paired_source_mmd_vs_identity": paired_improvement("source_mmd", "source_identity"),
     }
+    if ablation:
+        summary["paired_completion_ablation"] = {
+            "input_only_vs_identity": paired_improvement("source_input_only", "source_identity"),
+            "output_only_vs_identity": paired_improvement("source_output_only", "source_identity"),
+            "full_vs_input_only": paired_improvement("source_mmd", "source_input_only"),
+            "full_vs_output_only": paired_improvement("source_mmd", "source_output_only"),
+        }
     if reused_identity is not None:
         summary["source_identity_reused_from"] = reused_identity
     if spatial_base:
         summary["base_calibration_method"] = spatial_base
-    with calibration_outputs(output, output_method, "gene_metrics.csv", "completion_summary.json") as (csv_path, json_path):
+    suffix = "_ablation" if ablation else ""
+    with calibration_outputs(
+        output, output_method, f"gene_metrics{suffix}.csv", f"completion_summary{suffix}.json",
+    ) as (csv_path, json_path):
         table.to_csv(csv_path, index=False)
         save_json(summary, json_path)
     print(f"Gene completion metrics saved to {output}.")
@@ -1500,6 +1561,10 @@ def main(
         help="Score held-out genes for the identity source, validation-selected calibration, and each target flow.",
     )
     parser.add_argument(
+        "--completion-ablation", action="store_true",
+        help="Add input-only and output-only translation to --completion-metrics using the frozen shift.",
+    )
+    parser.add_argument(
         "--completion-baseline-method", choices=CALIBRATION_CHOICES,
         help="Reuse source_identity from this method's saved completion results in --output-dir.",
     )
@@ -1546,6 +1611,11 @@ def main(
         parser.error("Spatial averaging applies to --completion-metrics. For path ranking, select its pointwise base map.")
     if args.completion_baseline_method and not args.completion_metrics:
         parser.error("--completion-baseline-method requires --completion-metrics.")
+    if args.completion_ablation:
+        if not args.completion_metrics or args.calibration_method not in (None, "translation"):
+            parser.error("--completion-ablation requires --completion-metrics with translation.")
+        if args.completion_baseline_method:
+            parser.error("--completion-ablation uses fresh endpoints. Omit --completion-baseline-method.")
     if args.calibration_method and not (args.calibration_dir or args.statistic_correlation_dataset):
         parser.error("--calibration_method requires --calibration-dir or --statistic-correlation-dataset.")
     if args.max_spots is None:
