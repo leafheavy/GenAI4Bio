@@ -1,4 +1,4 @@
-"""Shared calibration maps and fitting methods for the source flow."""
+"""Shared calibration maps, fitting methods and prepared artifacts."""
 
 from __future__ import annotations
 
@@ -7,13 +7,18 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Iterator, Protocol, TypeVar
+from typing import Callable, Iterator, Mapping, Protocol, Sequence, TypeVar
 from uuid import uuid4
 
 import numpy as np
 import torch
 from scipy.optimize import minimize, minimize_scalar
 from scipy.spatial.distance import cdist
+
+try:
+    from .utils import load_json
+except ImportError:
+    from utils import load_json
 
 
 ExpressionArray = TypeVar("ExpressionArray", np.ndarray, torch.Tensor)
@@ -519,6 +524,48 @@ def prepared_calibration_method(
     ):
         raise ValueError(f"Invalid spatial averaging metadata for {name!r}.")
     return name, method
+
+
+def load_calibration_artifact(
+    directory: str | Path, requested: str | None,
+) -> tuple[str | None, dict, str, CalibrationMethod | SplineCalibrationMethod]:
+    root = Path(directory).expanduser()
+    file_method = requested
+    if not (root / calibration_filename("calibration.json", file_method)).is_file():
+        # Older single-method directories use an unsuffixed filename.
+        if (root / "calibration.json").is_file():
+            file_method = None
+        elif requested is None:
+            available = [
+                name for name in CALIBRATION_METHODS
+                if (root / calibration_filename("calibration.json", name)).is_file()
+            ]
+            if len(available) > 1:
+                raise ValueError(f"Select a calibration in {root} with --calibration_method.")
+            if available:
+                file_method = available[0]
+    metadata = load_json(root / calibration_filename("calibration.json", file_method))
+    name, method = prepared_calibration_method(metadata, requested or file_method)
+    return file_method, metadata, name, method
+
+
+def validate_calibration_context(
+    metadata: Mapping[str, object], *, data_info: Mapping[str, object], fold: int,
+    observed_genes: Sequence[str], preprocessing: str, target_spot_protocol: str,
+    test_indices: np.ndarray,
+) -> None:
+    expected = {
+        "fold": fold,
+        "observed_genes": list(observed_genes),
+        "sc_sha256": data_info["sc_sha256"],
+        "spatial_sha256": data_info["spatial_sha256"],
+        "preprocessing": preprocessing,
+        "target_spot_protocol": target_spot_protocol,
+        "target_test_indices": np.sort(test_indices).tolist(),
+    }
+    mismatches = [key for key, value in expected.items() if metadata.get(key) != value]
+    if mismatches:
+        raise ValueError(f"Prepared calibration differs from evaluation in {', '.join(mismatches)}.")
 
 
 def freeze_observed_calibration(

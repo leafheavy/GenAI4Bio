@@ -1,4 +1,4 @@
-"""Common technical metrics for stDiff, IMD-T, and external baselines."""
+"""Common technical metrics for Flow Matching, stDiff, IMD-T and external baselines."""
 
 from __future__ import annotations
 
@@ -338,6 +338,43 @@ def gene_metrics(
             }
         )
     return pd.DataFrame(records).set_index("gene")
+
+
+def unit_expression(values: np.ndarray) -> np.ndarray:
+    """Convert model coordinates to the bounded expression scale used for scoring."""
+    return np.clip((values + 1.0) / 2.0, 0.0, 1.0)
+
+
+def score_completion(
+    truth: np.ndarray, prediction: np.ndarray, *, genes: Sequence[str],
+) -> tuple[float, pd.DataFrame]:
+    scores = gene_metrics(truth, prediction, genes=genes)
+    mse = float(np.mean((prediction - truth) ** 2))
+    return mse, scores.where(np.isfinite(scores))
+
+
+def summarize_gene_metrics(scores: pd.DataFrame) -> dict:
+    summaries = {}
+    for metric, column in scores.items():
+        values = column.dropna()
+        summaries[metric] = {
+            "median": float(values.median()) if len(values) else None,
+            "defined_genes": len(values),
+        }
+    return summaries
+
+
+def completion_improvement(
+    candidate: tuple[float, pd.DataFrame], reference: tuple[float, pd.DataFrame],
+) -> dict:
+    candidate_mse, candidate_scores = candidate
+    reference_mse, reference_scores = reference
+    improvement = candidate_scores - reference_scores
+    improvement[["RMSE", "JS"]] *= -1
+    return {
+        "delta_mse": reference_mse - candidate_mse,
+        "gene_metric_improvement": summarize_gene_metrics(improvement),
+    }
 
 
 def clustering_metrics(

@@ -471,6 +471,8 @@ class NoiseScheduler:
         sample: torch.Tensor,
         model_pred_type: str = "noise",
         sample_pred_xstart: bool | None = None,
+        *,
+        generator: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if model_pred_type == "noise":
             pred_original_sample = self.reconstruct_x0(
@@ -491,9 +493,8 @@ class NoiseScheduler:
         )
         if add_noise and self._timestep_value(timestep) > 0:
             variance = self.get_variance(timestep)
-            pred_prev_sample = pred_prev_sample + variance**0.5 * torch.randn_like(
-                model_output
-            )
+            noise = torch.empty_like(model_output).normal_(generator=generator)
+            pred_prev_sample = pred_prev_sample + variance**0.5 * noise
         return pred_prev_sample, pred_original_sample
 
     def add_noise(

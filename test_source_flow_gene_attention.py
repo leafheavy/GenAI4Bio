@@ -765,6 +765,59 @@ class CompletionAblationTests(unittest.TestCase):
             self.assertEqual(len(calls), 0)
 
 
+class StDiffCompletionCalibrationTests(unittest.TestCase):
+    def test_paired_diffusion_replays_noise_and_refills_calibrated_observations(self) -> None:
+        try:
+            from Dataloader import FoldData, GeneFold
+            from calibration_method import SharedTranslation
+            from inference import StDiffCalibration, _evaluate_stdiff_completion
+            from model import build_noise_scheduler
+        except ModuleNotFoundError as error:
+            self.skipTest(f"Diffusion dependencies unavailable: {error}")
+
+        delta = 0.25
+        endpoint = torch.tensor([-0.4, 0.2, 0.9]).reshape(-1, 1)
+        scheduler = build_noise_scheduler("stdiff", 4)
+
+        class RecordingDenoiser(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.inputs = []
+
+            def forward(self, state, time, condition, **kwargs):
+                self.inputs.append((state.clone(), condition.clone()))
+                scale = scheduler.sqrt_inv_alphas_cumprod[time, None]
+                noise_scale = scheduler.sqrt_inv_alphas_cumprod_minus_one[time, None]
+                return (scale * state - endpoint) / noise_scale
+
+        model = RecordingDenoiser()
+        mask = np.array([1.0, 0.0, 1.0], dtype=np.float32)
+        keep = mask.astype(bool)
+        missing = np.array([1])
+        expression = np.array([[-0.9, 0.0, 0.5], [0.2, 0.0, 0.3], [0.1, 0.0, -0.8]], dtype=np.float32)
+        expression[:, missing] = np.clip(endpoint.numpy() + delta, -1, 1)
+        observed = np.where(keep, expression, -1.0)
+        fold = GeneFold(1, np.flatnonzero(keep), missing, ("a", "c"), ("b",))
+        data = FoldData(mask, expression, observed, expression, observed, observed, missing)
+        calibration = StDiffCalibration(SharedTranslation(delta), np.arange(len(expression)), {})
+        report, _ = _evaluate_stdiff_completion(
+            model, scheduler, fold, data, calibration, seed=1202, batch_size=len(expression),
+            num_workers=0, num_steps=4, device=torch.device("cpu"), show_progress=False,
+        )
+
+        self.assertEqual(len(model.inputs), 8)
+        for (state, condition), (mapped_state, mapped_condition) in zip(model.inputs[:4], model.inputs[4:]):
+            torch.testing.assert_close(state[:, missing], mapped_state[:, missing], rtol=0, atol=0)
+            torch.testing.assert_close(condition[:, missing], mapped_condition[:, missing], rtol=0, atol=0)
+            torch.testing.assert_close(state[:, keep], condition[:, keep])
+            torch.testing.assert_close(mapped_state[:, keep], mapped_condition[:, keep])
+            torch.testing.assert_close(mapped_condition[:, keep], condition[:, keep] - delta)
+
+        baseline, calibrated = report["by_method"]
+        self.assertGreater(baseline["mse"], 0.0)
+        self.assertAlmostEqual(calibrated["mse"], 0.0, places=10)
+
+
 class CalibrationRankMetricTests(unittest.TestCase):
     def test_translation_fit_with_unequal_row_counts_across_blocks(self) -> None:
         source = np.random.default_rng(42).uniform(-0.6, 0.6, size=(400, 3))

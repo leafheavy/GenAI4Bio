@@ -21,8 +21,9 @@ try:
     from .calibration_method import (
         CALIBRATION_CHOICES, CALIBRATION_METHODS, SPATIAL_MEAN_BASES, SPATIAL_MEAN_NEIGHBORS, CalibrationAdapter,
         ObservedCalibrationAdapter, SharedTranslation, calibration_filename, calibration_outputs,
-        prepared_calibration_method,
+        load_calibration_artifact, validate_calibration_context,
     )
+    from .metric import completion_improvement, score_completion, summarize_gene_metrics, unit_expression
     from .random_re_masking import build_masked_condition
     from .source_flow import (
         TARGET_ALL_SPOTS, TARGET_HELD_OUT_SPOTS, SourceFlowODESampler,
@@ -34,8 +35,9 @@ except ImportError:
     from calibration_method import (
         CALIBRATION_CHOICES, CALIBRATION_METHODS, SPATIAL_MEAN_BASES, SPATIAL_MEAN_NEIGHBORS, CalibrationAdapter,
         ObservedCalibrationAdapter, SharedTranslation, calibration_filename, calibration_outputs,
-        prepared_calibration_method,
+        load_calibration_artifact, validate_calibration_context,
     )
+    from metric import completion_improvement, score_completion, summarize_gene_metrics, unit_expression
     from random_re_masking import build_masked_condition
     from source_flow import (
         TARGET_ALL_SPOTS, TARGET_HELD_OUT_SPOTS, SourceFlowODESampler,
@@ -92,32 +94,15 @@ def _calibration_metadata(
     ):
         # Prior spatial runs read the underlying pointwise calibration directly.
         requested = spatial_base
-    file_method = requested
-    if not (root / calibration_filename("calibration.json", file_method)).is_file():
-        # Older single-method directories store both files without a suffix.
-        if (root / "calibration.json").is_file():
-            file_method = None
-        elif requested is None:
-            available = [name for name in CALIBRATION_METHODS
-                         if (root / calibration_filename("calibration.json", name)).is_file()]
-            if len(available) > 1:
-                raise ValueError(f"Select a calibration in {root} with --calibration_method.")
-            if available:
-                file_method = available[0]
-    metadata = load_json(root / calibration_filename("calibration.json", file_method))
-    method_name, method = prepared_calibration_method(metadata, requested or file_method)
+    file_method, metadata, method_name, method = load_calibration_artifact(root, requested)
     source_info = load_json(Path(args.source_run_dir).expanduser().resolve() / "data_info.json")
     observed_genes = [gene for gene, keep in zip(source.genes, source.observed_mask) if keep]
-    if (
-        metadata.get("fold") != args.fold
-        or metadata.get("observed_genes") != observed_genes
-        or metadata.get("sc_sha256") != source_info["sc_sha256"]
-        or metadata.get("spatial_sha256") != source_info["spatial_sha256"]
-        or metadata.get("preprocessing") != source.checkpoint["preprocessing"]
-        or metadata.get("target_spot_protocol", TARGET_HELD_OUT_SPOTS) != target_spot_protocol
-        or metadata.get("target_test_indices") != np.sort(test_indices).tolist()
-    ):
-        raise ValueError("Prepared calibration differs from the evaluation dataset, fold or ST spot protocol.")
+    validate_calibration_context(
+        {"target_spot_protocol": TARGET_HELD_OUT_SPOTS, **metadata},
+        data_info=source_info, fold=args.fold, observed_genes=observed_genes,
+        preprocessing=source.checkpoint["preprocessing"], target_spot_protocol=target_spot_protocol,
+        test_indices=test_indices,
+    )
     return file_method, metadata, method_name, method
 
 
@@ -532,12 +517,8 @@ def _compare_time(
     return scores
 
 
-def _unit_expression(values: np.ndarray) -> np.ndarray:
-    return np.clip((values + 1.0) / 2.0, 0.0, 1.0)
-
-
 def _endpoint_mse(samples: np.ndarray, truth: np.ndarray, fit_samples: int) -> float:
-    prediction = _unit_expression(samples[fit_samples:].mean(axis=0, dtype=np.float64))
+    prediction = unit_expression(samples[fit_samples:].mean(axis=0, dtype=np.float64))
     return float(np.mean((prediction - truth) ** 2))
 
 
@@ -587,7 +568,7 @@ def _completion_predictions(
     means = np.stack([draws.mean(axis=0, dtype=np.float64) for draws in endpoints])
     if neighborhood is not None:
         means = means[neighborhood].mean(axis=1)
-    return _unit_expression(means)
+    return unit_expression(means)
 
 
 def _translation_ablation_predictions(
@@ -613,7 +594,7 @@ def _translation_ablation_predictions(
                     raise FloatingPointError("Translation produced nonfinite endpoint states.")
                 means[translated_method].append(translated.mean(axis=0, dtype=np.float64))
         for name, values in means.items():
-            predictions[name] = _unit_expression(np.stack(values))
+            predictions[name] = unit_expression(np.stack(values))
     return predictions
 
 
@@ -688,7 +669,7 @@ def _compare_seed(
         }
         if score_endpoints:
             truth = source.target_expression[spot, missing].cpu().numpy()
-            truth = _unit_expression(truth)
+            truth = unit_expression(truth)
             baseline_mse += _endpoint_mse(source_samples[2], truth, args.fit_samples)
             for name, samples in candidate_samples.items():
                 candidate_mse[name] += _endpoint_mse(samples[2], truth, args.fit_samples)
@@ -1055,7 +1036,7 @@ def _compare_saved_calibrations(args, root, source, test_indices, targets, candi
     )
     for spot_number, (spot, condition, noise) in enumerate(spot_inputs):
         truth = source.target_expression[spot, missing].cpu().numpy()
-        truth = _unit_expression(truth)
+        truth = unit_expression(truth)
         samples = {
             name: _path_samples(
                 source.sampler, condition, missing, noise, times, args.batch_size,
@@ -1131,17 +1112,6 @@ def _run_with_baseline(args: argparse.Namespace, device: torch.device) -> None:
     print(f"Evaluation using the saved baseline at {root} written to {output}.")
 
 
-def _summarize_gene_metrics(scores: pd.DataFrame) -> dict:
-    summaries = {}
-    for metric, column in scores.items():
-        values = column.dropna()
-        summaries[metric] = {
-            "median": float(values.median()) if len(values) else None,
-            "defined_genes": len(values),
-        }
-    return summaries
-
-
 def _completion_ablation_methods(arm: str, reuse_baselines: bool) -> tuple[str, ...]:
     if arm not in COMPLETION_ABLATION_ARMS:
         return COMPLETION_ABLATION_METHODS
@@ -1157,21 +1127,13 @@ def _completion_ablation_filenames(arm: str) -> tuple[str, str]:
 
 
 def _completion_comparisons(source_scores: Mapping[str, tuple[float, pd.DataFrame]]) -> dict:
-    def compare(candidate: str, reference: str) -> dict:
-        candidate_mse, candidate_scores = source_scores[candidate]
-        reference_mse, reference_scores = source_scores[reference]
-        improvement = candidate_scores - reference_scores
-        improvement[["RMSE", "JS"]] *= -1
-        return {
-            "delta_mse": reference_mse - candidate_mse,
-            "gene_metric_improvement": _summarize_gene_metrics(improvement),
-        }
-
     comparisons = {}
     if all(name in source_scores for name in COMPLETION_BASELINES):
-        comparisons["paired_source_mmd_vs_identity"] = compare("source_mmd", "source_identity")
+        comparisons["paired_source_mmd_vs_identity"] = completion_improvement(
+            source_scores["source_mmd"], source_scores["source_identity"],
+        )
     ablation = {
-        name: compare(candidate, reference)
+        name: completion_improvement(source_scores[candidate], source_scores[reference])
         for name, candidate, reference in (
             ("input_only_vs_identity", "source_input_only", "source_identity"),
             ("output_only_vs_identity", "source_output_only", "source_identity"),
@@ -1220,7 +1182,7 @@ def _read_completion_scores(
         if scores.index.has_duplicates or set(scores.index) != set(genes):
             raise ValueError(f"Saved {name} genes in {csv_path} differ from {summary_path}.")
         scores = scores.reindex(genes)
-        if np.isinf(scores.to_numpy()).any() or _summarize_gene_metrics(scores) != rows[0]["gene_metrics"]:
+        if np.isinf(scores.to_numpy()).any() or summarize_gene_metrics(scores) != rows[0]["gene_metrics"]:
             raise ValueError(f"Saved {name} scores in {csv_path} differ from {summary_path}.")
         source_scores[name] = (float(mse), scores)
     return source_scores
@@ -1303,11 +1265,6 @@ def _load_completion_source_scores(
 
 
 def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> None:
-    try:
-        from .metric import gene_metrics
-    except ImportError:
-        from metric import gene_metrics
-
     reports = []
     tables = []
     reused_summary = None
@@ -1317,17 +1274,12 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
     ablation = getattr(args, "completion_ablation", False)
     source_methods = _completion_ablation_methods(ablation, bool(reuse_method)) if ablation else COMPLETION_BASELINES
 
-    def score_prediction(prediction):
-        scores = gene_metrics(truth, prediction, genes=genes)
-        mse = float(np.mean((prediction - truth) ** 2))
-        return mse, scores.where(np.isfinite(scores))
-
     def record(method, mse, scores, *, target_seed=None):
         reports.append({
             "method": method,
             "target_seed": target_seed,
             "mse": mse,
-            "gene_metrics": _summarize_gene_metrics(scores),
+            "gene_metrics": summarize_gene_metrics(scores),
         })
         tables.append(scores.assign(method=method, target_seed=target_seed).reset_index())
 
@@ -1356,7 +1308,7 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
             genes = [gene for gene, keep in zip(source.genes, source.missing_mask) if keep]
             missing = source.missing_mask.to(source.target_expression.device)
             expression = source.target_expression[spots.tolist()][:, missing].cpu().numpy()
-            truth = _unit_expression(expression)
+            truth = unit_expression(expression)
 
             checkpoint = Path(args.source_run_dir).expanduser().resolve() / "checkpoints" / f"fold_{args.fold:02d}.pt"
             identity_context = {
@@ -1400,21 +1352,26 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
                 predictions = _translation_ablation_predictions(
                     args, source, spots, selected_calibration, methods=methods_to_score,
                 )
-                source_scores = saved_scores | {name: score_prediction(prediction) for name, prediction in predictions.items()}
+                source_scores = saved_scores | {
+                    name: score_completion(truth, prediction, genes=genes)
+                    for name, prediction in predictions.items()
+                }
             else:
                 identity = saved_scores.get("source_identity")
                 if identity is None:
-                    identity = score_prediction(_completion_predictions(
+                    prediction = _completion_predictions(
                         args, source, source.sampler, inference_spots, neighborhood=neighborhood,
                         progress_label=f"Fold {args.fold}, source_identity",
-                    ))
+                    )
+                    identity = score_completion(truth, prediction, genes=genes)
                 source_scores = dict.fromkeys(source_methods, identity)
                 source_scores.update(saved_scores)
                 if selected_calibration is not None:
-                    source_scores["source_mmd"] = score_prediction(_completion_predictions(
+                    prediction = _completion_predictions(
                         args, source, source.sampler, inference_spots, selected_calibration, neighborhood=neighborhood,
                         progress_label=f"Fold {args.fold}, source_mmd",
-                    ))
+                    )
+                    source_scores["source_mmd"] = score_completion(truth, prediction, genes=genes)
             for name in source_methods:
                 record(name, *source_scores[name])
 
@@ -1423,7 +1380,7 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
                 args, source, sampler, inference_spots, neighborhood=neighborhood,
                 progress_label=f"Fold {args.fold}, target_supervised seed {seed}",
             )
-            record("target_supervised", *score_prediction(prediction), target_seed=seed)
+            record("target_supervised", *score_completion(truth, prediction, genes=genes), target_seed=seed)
         del sampler, target
 
     summary = {
