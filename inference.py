@@ -51,6 +51,9 @@ from utils import (
 )
 
 
+DEFAULT_STDIFF_EVALUATION_DIR = Path("results/stDiff_evaluation_full_test")
+
+
 def model_sample(
     model: torch.nn.Module,
     *,
@@ -551,9 +554,9 @@ def run_inference(
                 f"Expected {len(folds)} fold checkpoints, found {len(checkpoint_files)}."
             )
 
-    mode_dir = "completion_metrics" if calibrations else "inference"
+    default_output_dir = DEFAULT_STDIFF_EVALUATION_DIR if calibrations else training_dir / "inference"
     destination = ensure_output_dir(
-        output_dir or (training_dir / mode_dir),
+        output_dir or default_output_dir,
         allow_existing=allow_existing,
     )
     set_seed(inference_seed)
@@ -743,7 +746,11 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Run checkpoint-only migrated stDiff/IMD-T inference"
     )
     parser.add_argument("--checkpoint-dir", required=True)
-    parser.add_argument("--output-dir", default=None)
+    parser.add_argument(
+        "--output-dir",
+        help=f"Override ./{DEFAULT_STDIFF_EVALUATION_DIR.as_posix()}/ for paired evaluation "
+             "or the training run's inference/ directory for regular inference.",
+    )
     parser.add_argument("--sc-path", default=None)
     parser.add_argument("--spatial-path", default=None)
     parser.add_argument("--device", default=None)
