@@ -468,6 +468,16 @@ def _evaluate_stdiff_completion(
     return report, tables
 
 
+def _save_completion_report(destination: Path, method: str, summary: dict, scores: pd.DataFrame) -> None:
+    with calibration_outputs(destination, method, "gene_metrics.csv", "completion_summary.json") as (
+        csv_path, json_path,
+    ):
+        scores.to_csv(csv_path, index=False)
+        save_json(summary, json_path)
+    summary_name = calibration_filename("completion_summary.json", method)
+    print(f"Gene completion metrics saved to {destination / summary_name}.")
+
+
 def run_inference(
     *,
     checkpoint_dir: str | Path,
@@ -554,11 +564,19 @@ def run_inference(
                 f"Expected {len(folds)} fold checkpoints, found {len(checkpoint_files)}."
             )
 
-    default_output_dir = DEFAULT_STDIFF_EVALUATION_DIR if calibrations else training_dir / "inference"
-    destination = ensure_output_dir(
-        output_dir or default_output_dir,
-        allow_existing=allow_existing,
-    )
+    destination = Path(output_dir or (training_dir / "inference"))
+    fold_destinations = {}
+    if calibrations and output_dir is None:
+        root = DEFAULT_STDIFF_EVALUATION_DIR / "completion_metrics"
+        dataset, split_seed = experiment["dataset"], settings["split_seed"]
+        fold_destinations = {
+            fold.fold: ensure_output_dir(
+                root / f"{dataset}_seed{split_seed}_fold{fold.fold}", allow_existing=allow_existing,
+            )
+            for fold in folds
+        }
+    else:
+        destination = ensure_output_dir(destination, allow_existing=allow_existing)
     set_seed(inference_seed)
     all_predictions = None if calibrations else np.zeros_like(prepared.spatial_array, dtype=np.float32)
     all_pre_sg = (
@@ -692,15 +710,42 @@ def run_inference(
             "batch_size": loader_batch_size,
             "diffusion_steps": diffusion_steps,
             "prediction_range": [0, 1],
-            "folds": completion_reports,
         }
-        with calibration_outputs(destination, calibration_method, "gene_metrics.csv", "completion_summary.json") as (
-            csv_path, json_path,
-        ):
-            scores.to_csv(csv_path, index=False)
-            save_json(summary, json_path)
-        summary_name = calibration_filename("completion_summary.json", calibration_method)
-        print(f"Gene completion metrics saved to {destination / summary_name}.")
+        if fold_destinations:
+            for report in completion_reports:
+                fold_number = report["fold"]
+                checkpoint_name = f"fold_{fold_number:02d}.pt"
+                checkpoint_hash = checkpoint_hashes[checkpoint_name]
+                calibration_file = Path(report["calibration_file"])
+                fold_summary = {
+                    **summary,
+                    **report,
+                    "settings": {
+                        "fold": fold_number,
+                        "seed": inference_seed,
+                        "batch_size": loader_batch_size,
+                        "diffusion_steps": diffusion_steps,
+                        "checkpoint_dir": str(checkpoints_path),
+                        "calibration_dir": str(calibration_file.parent),
+                    },
+                    "calibration_file": calibration_file.name,
+                    "checkpoint_sha256": {checkpoint_name: checkpoint_hash},
+                    "source_identity_inputs": {
+                        "checkpoint_sha256": checkpoint_hash,
+                        "sc_sha256": data_info["sc_sha256"],
+                        "spatial_sha256": data_info["spatial_sha256"],
+                        "device": str(resolved_device),
+                    },
+                    "test_spots": report["evaluated_spots"],
+                    "endpoint_evaluation_draws": 1,
+                    "by_method": [dict(row, target_seed=None) for row in report["by_method"]],
+                }
+                fold_scores = scores.loc[scores["fold"] == fold_number].drop(columns="fold").assign(target_seed=pd.NA)
+                _save_completion_report(fold_destinations[fold_number], calibration_method, fold_summary, fold_scores)
+        else:
+            _save_completion_report(
+                destination, calibration_method, dict(summary, folds=completion_reports), scores,
+            )
         return scores
 
     prediction = (all_predictions + 1.0) / 2.0
@@ -748,8 +793,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--checkpoint-dir", required=True)
     parser.add_argument(
         "--output-dir",
-        help=f"Override ./{DEFAULT_STDIFF_EVALUATION_DIR.as_posix()}/ for paired evaluation "
-             "or the training run's inference/ directory for regular inference.",
+        help=f"Write combined paired reports here instead of per-fold reports under "
+             f"./{DEFAULT_STDIFF_EVALUATION_DIR.as_posix()}/completion_metrics/. "
+             "Also overrides the training run's inference/ directory for regular inference.",
     )
     parser.add_argument("--sc-path", default=None)
     parser.add_argument("--spatial-path", default=None)
