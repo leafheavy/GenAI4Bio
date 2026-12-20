@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import shutil
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Iterator, Mapping, Sequence
 
@@ -235,25 +236,27 @@ def _path_samples(
     include_endpoint: bool = False,
     calibrate_output: bool = True,
 ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Sample missing-gene paths and keep any returned endpoints in the sampler's dtype."""
+    """Integrate draws sharing one condition or carrying one condition per noise row."""
     if calibration is not None:
         observed = ~missing
-        target_observed = condition[observed]
+        target_observed = condition[..., observed]
         source_observed = calibration.inverse_condition(target_observed.clone())
         if source_observed.shape != target_observed.shape or not torch.isfinite(source_observed).all():
             raise ValueError("Inverse calibration must return a finite observed condition of the same shape.")
         condition = condition.clone()
-        condition[observed] = source_observed
+        condition[..., observed] = source_observed
 
     integration_times = (0.0, *times)
     if integration_times[-1] != 1.0:
         integration_times += (1.0,)
 
     states, velocities, endpoints = [], [], []
-    for noise_batch in noise.split(batch_size):
-        batch_condition = condition.expand(noise_batch.shape[0], -1)
+    conditions = condition.expand(len(noise), -1)
+    for start in range(0, len(noise), batch_size):
+        rows = slice(start, start + batch_size)
+        batch_condition = conditions[rows]
         path = sampler.integrate_trajectory(
-            noise_batch.to(condition.device), batch_condition, integration_times
+            noise[rows].to(condition.device), batch_condition, integration_times
         )[1:]
         # The missing marginal inherits the missing component of the actual ODE derivative.
         velocity = torch.empty_like(path[:len(times), :, missing])
@@ -265,18 +268,19 @@ def _path_samples(
         if calibration is not None and calibrate_output:
             # The sampler evolves the full state, but the compared path lives
             # on the conditional fibre with the observed coordinates fixed.
-            source_state = path.reshape(-1, path.shape[-1]).clone()
-            source_state[:, observed] = source_observed
+            source_state = path.clone()
+            source_state[..., observed] = source_observed.expand(len(noise), -1)[rows]
             source_velocity = torch.zeros_like(path)
             source_velocity[:len(times), :, missing] = velocity
-            flat_velocity = source_velocity.reshape_as(source_state)
-            target_state, target_velocity = calibration.push_forward(source_state, flat_velocity)
-            if target_state.shape != source_state.shape or target_velocity.shape != flat_velocity.shape:
+            flat_state = source_state.flatten(0, 1)
+            target_state, target_velocity = calibration.push_forward(flat_state, source_velocity.flatten(0, 1))
+            if target_state.shape != flat_state.shape or target_velocity.shape != flat_state.shape:
                 raise ValueError("Calibration must preserve the full state and tangent shapes.")
-            observed_states = target_state[:, observed]
+            observed_states = target_state.reshape_as(path)[..., observed]
+            expected = target_observed.expand(len(noise), -1)[rows]
             observed_velocities = target_velocity[:, observed]
             if not (
-                torch.allclose(observed_states, target_observed.expand_as(observed_states), atol=1e-6)
+                torch.allclose(observed_states, expected.expand_as(observed_states), atol=1e-6)
                 and torch.allclose(observed_velocities, torch.zeros_like(observed_velocities), atol=1e-6)
             ):
                 raise ValueError("Calibration must send source states and tangents to the target condition fibre.")
@@ -543,21 +547,39 @@ def _completion_neighborhood(
     return inference_spots, positions[members]
 
 
+def _completion_spots_per_batch(args, num_spots: int) -> int:
+    """Pack whole spots up to the trajectory cap. Large K still splits within a spot."""
+    return max(1, min(num_spots, args.batch_size // args.evaluation_samples))
+
+
 def _completion_endpoints(
     args, source, sampler, spots, calibration=None, *, progress_label: str,
     calibrate_output: bool = True,
 ) -> Iterator[np.ndarray]:
+    """Yield [K, missing genes] per spot, preserving the per-spot RNG stream."""
     missing = source.missing_mask.to(source.target_expression.device)
-    for _, condition, noise in tqdm(
-        _spot_inputs(args, source, spots), total=len(spots),
-        desc=progress_label, unit="spot", dynamic_ncols=True,
-    ):
-        # Replay the same draws scored by the path experiment, skipping the fit draws.
-        _, _, endpoints = _path_samples(
-            sampler, condition, missing, noise[args.fit_samples:], (), args.batch_size,
-            calibration=calibration, include_endpoint=True, calibrate_output=calibrate_output,
-        )
-        yield endpoints
+    draws = args.evaluation_samples
+    group_size = _completion_spots_per_batch(args, len(spots))
+    if group_size > 1 and not getattr(sampler, "row_separable", False):
+        raise ValueError("Batching different spots requires a row-separable flow.")
+    inputs = _spot_inputs(args, source, spots)
+    with tqdm(total=len(spots), desc=progress_label, unit="spot", dynamic_ncols=True) as progress:
+        while group := tuple(islice(inputs, group_size)):
+            # Keep the original randn shape for each spot, including its unused fit draws.
+            if len(group) == 1:
+                _, condition, noise = group[0]
+                noise = noise[args.fit_samples:]
+            else:
+                condition = torch.stack([c for _, c, _ in group])
+                if draws > 1:
+                    condition = condition.repeat_interleave(draws, dim=0)
+                noise = torch.cat([z[args.fit_samples:] for _, _, z in group])
+            _, _, endpoints = _path_samples(
+                sampler, condition, missing, noise, (), args.batch_size,
+                calibration=calibration, include_endpoint=True, calibrate_output=calibrate_output,
+            )
+            progress.update(len(group))
+            yield from endpoints.reshape(len(group), draws, -1)
 
 
 def _completion_predictions(
@@ -1149,7 +1171,7 @@ def _completion_comparisons(source_scores: Mapping[str, tuple[float, pd.DataFram
 
 def _completion_sampling_differences(saved: dict, current: dict) -> list[str]:
     changed = [name for name in COMPLETION_SAMPLING_SETTINGS if saved.get(name) != current.get(name)]
-    # Completion splits only evaluation draws, so any batch cap at or above their count is equivalent.
+    # Old reports always integrated one spot at a time. Match both batch dimensions.
     saved_batch_size = saved.get("batch_size")
     draws = current["evaluation_samples"]
     if (
@@ -1157,6 +1179,8 @@ def _completion_sampling_differences(saved: dict, current: dict) -> list[str]:
         or min(saved_batch_size, draws) != min(current["batch_size"], draws)
     ):
         changed.append("batch_size")
+    if saved.get("spots_per_batch", 1) != current.get("spots_per_batch", 1):
+        changed.append("spots_per_batch (check --batch-size)")
     return changed
 
 
@@ -1200,11 +1224,11 @@ def _save_completion_metrics(
 
 
 def _load_completion_source_scores(
-    args: argparse.Namespace, output: Path, checkpoint: Path, context: dict, *,
+    current: dict, output: Path, checkpoint: Path, context: dict, *,
     full_calibration: Mapping[str, object] | None = None,
 ) -> tuple[dict[str, tuple[float, pd.DataFrame]], str, str | None]:
     """Read prior source scores for the same evaluation and optionally the same frozen shift."""
-    method = args.completion_baseline_method
+    method = current["completion_baseline_method"]
     summary_path = output / calibration_filename("completion_summary.json", method)
     csv_path = output / calibration_filename("gene_metrics.csv", method)
     if not (summary_path.is_file() and csv_path.is_file()):
@@ -1213,7 +1237,7 @@ def _load_completion_source_scores(
     summary_mtime = summary_path.stat().st_mtime_ns
     saved = load_json(summary_path)
     settings = saved["settings"]
-    changed = _completion_sampling_differences(settings, vars(args))
+    changed = _completion_sampling_differences(settings, current)
     changed.extend(
         name for name in ("preprocessing", "evaluated_spot_indices", "missing_genes")
         if saved.get(name) != context[name]
@@ -1237,7 +1261,7 @@ def _load_completion_source_scores(
         data_info = load_json(run_dir / "data_info.json")
         for name, default in (("sc_path", "sc_h5ad"), ("spatial_path", "spatial_h5ad")):
             old = settings.get(name) or data_info.get(default)
-            new = getattr(args, name, None) or data_info.get(default)
+            new = current.get(name) or data_info.get(default)
             if not old or not new or Path(old).expanduser().resolve() != Path(new).expanduser().resolve():
                 changed.append(name)
         if checkpoint.stat().st_mtime_ns > summary_mtime:
@@ -1335,13 +1359,14 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
                     "inferred_spots": len(inference_spots),
                     "neighbor_rows_sha256": hashlib.sha256(neighbor_rows.tobytes()).hexdigest(),
                 }
+            settings = {**vars(args), "spots_per_batch": _completion_spots_per_batch(args, len(inference_spots))}
             saved_scores = {}
             if reuse_method and (reuse_method in SPATIAL_MEAN_BASES) != bool(spatial_base):
                 print(f"{reuse_method} uses different spatial averaging. Computing source_identity for this run.")
                 reuse_method = None
             if reuse_method:
                 saved_scores, reused_summary, identity_device = _load_completion_source_scores(
-                    args, output, checkpoint, identity_context,
+                    settings, output, checkpoint, identity_context,
                     full_calibration=calibration_context if ablation else None,
                 )
                 identity_context["source_identity_inputs"]["device"] = identity_device
@@ -1384,7 +1409,7 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
         del sampler, target
 
     summary = {
-        "settings": vars(args),
+        "settings": settings,
         **identity_context,
         **calibration_context,
         "test_spots": len(test_indices),
@@ -1706,7 +1731,10 @@ def main(
     parser.add_argument("--num-times", type=int, default=5)
     parser.add_argument("--fit-samples", type=int, default=128)
     parser.add_argument("--evaluation-samples", type=int, default=128)
-    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument(
+        "--batch-size", type=int, default=16,
+        help="Max simultaneous ODE trajectories. Completion packs multiple spots when their draws fit.",
+    )
     parser.add_argument("--rff-features", type=int, default=32)
     parser.add_argument("--ode-steps", type=int, default=20)
     parser.add_argument("--ridge", type=float, default=1e-4)

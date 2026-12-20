@@ -421,6 +421,76 @@ class FixedPathVelocityTests(unittest.TestCase):
         self.assertAlmostEqual(scores["half_squared_velocity_gap_reduction"], 0.0, places=7)
 
 
+class CompletionBatchingTests(unittest.TestCase):
+    def test_batching_preserves_draws_conditions_spot_order_and_translation_arms(self) -> None:
+        try:
+            from . import flow_path_comparison as flow
+        except ImportError:
+            import flow_path_comparison as flow
+
+        calls = []
+
+        def trajectory(noise, condition, times):
+            self.assertEqual(times, (0.0, 1.0))
+            calls.append((noise.clone(), condition.clone()))
+            return torch.stack((noise, noise / 5 + condition.roll(1, dims=1)))
+
+        observed = torch.tensor([True, False, True, False, True])
+        source = SimpleNamespace(
+            genes=tuple("abcde"), observed_mask=observed, missing_mask=~observed,
+            target_expression=torch.linspace(-0.9, 0.9, 35).reshape(7, 5),
+            sampler=SimpleNamespace(row_separable=True, integrate_trajectory=trajectory),
+        )
+        spots = np.array([6, 1, 3, 5, 4, 2, 0])
+        translation = flow.SharedTranslation(0.125)
+        for draws, batch_size, sizes in (
+            (1, 4, [4, 3]), (2, 5, [4, 4, 4, 2]), (5, 2, [2, 2, 1] * 7),
+        ):
+            with self.subTest(draws=draws, batch_size=batch_size):
+                args = SimpleNamespace(fold=1, fit_samples=3, evaluation_samples=draws, batch_size=batch_size, seed=42)
+                generator = torch.Generator().manual_seed(args.seed)
+                expected_noise = torch.cat([
+                    torch.randn(args.fit_samples + draws, 5, generator=generator)[args.fit_samples:] for _ in spots
+                ])
+                masked = torch.where(observed, source.target_expression[spots], -1.0)
+                for calibration in (None, translation):
+                    calls.clear()
+                    result = np.stack(list(flow._completion_endpoints(
+                        args, source, source.sampler, spots, calibration, progress_label="Completion",
+                    )))
+                    self.assertEqual([len(z) for z, _ in calls], sizes)
+                    self.assertTrue(torch.equal(torch.cat([z for z, _ in calls]), expected_noise))
+                    condition = masked.repeat_interleave(draws, dim=0)
+                    delta = translation.delta if calibration else 0.0
+                    condition[:, observed] -= delta
+                    self.assertTrue(torch.equal(torch.cat([c for _, c in calls]), condition))
+                    expected = (expected_noise / 5 + condition.roll(1, dims=1) + delta)[:, ~observed]
+                    np.testing.assert_array_equal(result, expected.reshape(len(spots), draws, 2).numpy())
+
+                def ablation(cap):
+                    args.batch_size = cap
+                    return flow._translation_ablation_predictions(
+                        args, source, spots, translation, methods=flow.COMPLETION_ABLATION_METHODS,
+                    )
+
+                packed, serial = ablation(batch_size), ablation(draws)
+                for method in flow.COMPLETION_ABLATION_METHODS:
+                    np.testing.assert_array_equal(packed[method], serial[method])
+
+    def test_coupled_sampler_cannot_mix_spots(self) -> None:
+        try:
+            from .flow_path_comparison import _completion_endpoints
+        except ImportError:
+            from flow_path_comparison import _completion_endpoints
+
+        args = SimpleNamespace(evaluation_samples=1, batch_size=128)
+        source = SimpleNamespace(missing_mask=torch.tensor([False, True]), target_expression=torch.zeros(2, 2))
+        with self.assertRaisesRegex(ValueError, "row-separable"):
+            next(_completion_endpoints(
+                args, source, SimpleNamespace(row_separable=False), np.arange(2), progress_label="Completion",
+            ))
+
+
 class SpatialCompletionTests(unittest.TestCase):
     def test_neighbors_use_only_eligible_rows_and_count_center_once(self) -> None:
         if __package__:
@@ -476,6 +546,12 @@ class SpatialCompletionTests(unittest.TestCase):
         # Each ST endpoint is 3(x - 0.25) + 0.25. Average (2.5, 0.25, -2.0) before scoring.
         np.testing.assert_allclose(predictions, [[0.625], [0.625]])
         np.testing.assert_allclose(conditions, [[-0.75, -1.0], [0.75, -1.0], [0.0, -1.0]])
+        args.batch_size = 6
+        sampler.row_separable = True
+        packed = _completion_predictions(
+            args, source, sampler, spots, SharedTranslation(0.25), neighborhood=groups,
+        )
+        np.testing.assert_array_equal(packed, predictions)
 
 
 class CompletionIdentityReuseTests(unittest.TestCase):
@@ -539,6 +615,7 @@ class CompletionIdentityReuseTests(unittest.TestCase):
                 baseline["settings"]["device"] = "cuda:0"
                 if legacy:
                     baseline.pop("source_identity_inputs")
+                    baseline["settings"].pop("spots_per_batch")
                 else:
                     baseline["source_identity_inputs"]["device"] = "cuda:0"
                 baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
@@ -596,9 +673,16 @@ class CompletionIdentityReuseTests(unittest.TestCase):
                 paired = json.loads(baseline_path.read_text(encoding="utf-8"))["paired_source_mmd_vs_identity"]
                 self.assertEqual(paired["delta_mse"], 0.0)
                 if not legacy:
+                    single = ("--evaluation-samples", "1", "--batch-size")
+                    run("multiplication", [identity], *single, "4").assert_called_once()
+                    settings = json.loads(baseline_path.read_text(encoding="utf-8"))["settings"]
+                    self.assertEqual(settings["spots_per_batch"], 3)
+                    run("multiplication", [], *reuse, *single, "3").assert_not_called()
+                    with self.assertRaisesRegex(ValueError, "spots_per_batch"):
+                        run("multi2", [], *reuse, *single, "2")
                     checkpoint.write_bytes(b"changed source weights")
                     with self.assertRaisesRegex(ValueError, "checkpoint_sha256"):
-                        run("multi2", [], *reuse)
+                        run("multi2", [], *reuse, *single, "3")
 
 
 class CompletionAblationTests(unittest.TestCase):

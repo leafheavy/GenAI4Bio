@@ -13,3 +13,4 @@ checkpoints/
 *.pt
 *.pth
 *.ckpt
+结果汇总.md
