@@ -42,6 +42,7 @@ from model import (
 )
 from source_flow import TARGET_ALL_SPOTS, TARGET_HELD_OUT_SPOTS, target_spot_partitions
 from utils import (
+    DEFAULT_SPADIT_EVALUATION_DIR,
     ensure_output_dir,
     load_json,
     resolve_device,
@@ -52,7 +53,6 @@ from utils import (
 
 
 DEFAULT_STDIFF_EVALUATION_DIR = Path("results/stDiff_evaluation_full_test")
-DEFAULT_SPADIT_EVALUATION_DIR = Path("results/spaDiT_evaluation_full_test")
 
 
 def model_sample(
@@ -649,7 +649,8 @@ def run_inference(
                 f"Expected {len(folds)} fold checkpoints, found {len(checkpoint_files)}."
             )
 
-    destination = Path(output_dir or (training_dir / "inference"))
+    run_dir = DEFAULT_SPADIT_EVALUATION_DIR / training_dir.name if method == "spadit" else training_dir
+    destination = Path(output_dir or (run_dir / "inference"))
     fold_destinations = {}
     if calibrations and output_dir is None:
         evaluation_root = DEFAULT_SPADIT_EVALUATION_DIR if method == "spadit" else DEFAULT_STDIFF_EVALUATION_DIR
@@ -890,9 +891,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--checkpoint-dir", required=True)
     parser.add_argument(
         "--output-dir",
-        help="Combine selected folds here. Default paired reports go under "
-             "results/{stDiff,spaDiT}_evaluation_full_test/completion_metrics/. "
-             "Also overrides the training run's inference/ directory for regular inference.",
+        help="Combine selected folds here or override the regular inference directory. "
+             f"SpaDiT defaults to {DEFAULT_SPADIT_EVALUATION_DIR} with completion_metrics/ "
+             "for paired reports and <run>/inference/ for predictions.",
     )
     parser.add_argument("--sc-path", default=None)
     parser.add_argument("--spatial-path", default=None)

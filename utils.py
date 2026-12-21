@@ -20,6 +20,13 @@ import numpy as np
 import torch
 
 
+DEFAULT_SPADIT_EVALUATION_DIR = (
+    Path("/home/yezhong/GenAI4Bio/MyCode/results/spaDiT_evaluation_full_test")
+    if sys.platform.startswith("linux")
+    else Path(__file__).resolve().parent / "results" / "spaDiT_evaluation_full_test"
+)
+
+
 def set_seed(seed: int, deterministic: bool = False) -> torch.Generator:
     """Seed Python, NumPy, PyTorch, CUDA, and a CPU DataLoader generator."""
 
@@ -153,6 +160,7 @@ def environment_snapshot() -> dict[str, Any]:
 
 
 __all__ = [
+    "DEFAULT_SPADIT_EVALUATION_DIR",
     "ensure_output_dir",
     "environment_snapshot",
     "load_json",

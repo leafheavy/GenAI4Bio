@@ -34,6 +34,7 @@ from model import (
     resolve_attention_architecture,
 )
 from utils import (
+    DEFAULT_SPADIT_EVALUATION_DIR,
     ensure_output_dir,
     environment_snapshot,
     load_json,
@@ -262,7 +263,7 @@ def _imdt_classes(prepared: PreparedData) -> int:
 def train_experiment(
     method: str,
     *,
-    output_dir: str | Path,
+    output_dir: str | Path | None = None,
     dataset: str | int = "dataset5",
     data_root: str | Path = DEFAULT_DATA_ROOT,
     sc_path: str | Path | None = None,
@@ -282,6 +283,13 @@ def train_experiment(
     settings = TrainSettings.from_mapping(
         method_key, settings_values, architecture=architecture
     )
+    sc_file, spatial_file, dataset_name = _resolve_input_paths(
+        dataset, data_root, sc_path, spatial_path
+    )
+    if output_dir is None:
+        if method_key != "spadit":
+            raise ValueError(f"--output-dir is required for {method_key}.")
+        output_dir = DEFAULT_SPADIT_EVALUATION_DIR / f"{dataset_name}_seed{settings.split_seed}"
     resolved_device = resolve_device(device)
     run_dir = ensure_output_dir(output_dir, allow_existing=allow_existing)
     existing_experiment_path = run_dir / "experiment.json"
@@ -310,9 +318,6 @@ def train_experiment(
     checkpoint_dir = run_dir / "checkpoints"
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
-    sc_file, spatial_file, dataset_name = _resolve_input_paths(
-        dataset, data_root, sc_path, spatial_path
-    )
     adata_seq, adata_spatial = load_paired_h5ad(
         sc_file,
         spatial_file,
@@ -461,7 +466,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data-root", default=str(DEFAULT_DATA_ROOT))
     parser.add_argument("--sc-path", default=None)
     parser.add_argument("--spatial-path", default=None)
-    parser.add_argument("--output-dir", required=True)
+    parser.add_argument(
+        "--output-dir", help=f"Required except for SpaDiT, which defaults to {DEFAULT_SPADIT_EVALUATION_DIR}/<dataset>_seed<seed>.",
+    )
     parser.add_argument("--device", default=None)
     parser.add_argument(
         "--batch-size", type=int, help="Default: 64 genes for SpaDiT, 8 for gene attention, 512 otherwise."

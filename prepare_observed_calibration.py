@@ -16,14 +16,14 @@ try:
         calibration_filename, calibration_outputs, freeze_observed_calibration, prepared_calibration_method,
     )
     from .calibration_method import SharedTranslation as SharedTranslation
-    from .utils import load_json, resolve_device, save_json, sha256_file
+    from .utils import DEFAULT_SPADIT_EVALUATION_DIR, load_json, resolve_device, save_json, sha256_file
 except ImportError:
     from calibration_method import (
         CALIBRATION_CHOICES, DEFAULT_CALIBRATION_METHOD, SPATIAL_MEAN_BASES, SPATIAL_MEAN_NEIGHBORS,
         calibration_filename, calibration_outputs, freeze_observed_calibration, prepared_calibration_method,
     )
     from calibration_method import SharedTranslation as SharedTranslation
-    from utils import load_json, resolve_device, save_json, sha256_file
+    from utils import DEFAULT_SPADIT_EVALUATION_DIR, load_json, resolve_device, save_json, sha256_file
 
 
 def _save_spatial_calibration(output: Path, name: str, base: dict) -> Path:
@@ -48,7 +48,6 @@ def prepare(args: argparse.Namespace) -> Path:
     requested = getattr(args, "calibration_method", DEFAULT_CALIBRATION_METHOD)
     spatial_base = SPATIAL_MEAN_BASES.get(requested)
     method_name = spatial_base or requested
-    output = Path(args.output_dir).expanduser().resolve()
     source_run = Path(args.source_run_dir).expanduser()
     target_run = Path(args.target_run_dir).expanduser() if args.target_run_dir else None
     source_info = load_json(source_run / "data_info.json")
@@ -74,6 +73,13 @@ def prepare(args: argparse.Namespace) -> Path:
         if experiment.get("method") != source["method"] or source.get("epoch") != experiment["settings"]["epochs"]:
             raise ValueError(f"Observed calibration requires a completed {source['method']} fold checkpoint.")
         source_preprocessing = experiment.get("preprocessing")
+    if args.output_dir is not None:
+        output = Path(args.output_dir).expanduser().resolve()
+    elif source.get("method") == "spadit":
+        run = f"{experiment['dataset']}_seed{experiment['settings']['split_seed']}"
+        output = DEFAULT_SPADIT_EVALUATION_DIR / "calibration" / f"{run}_fold{args.fold}"
+    else:
+        raise ValueError("--output-dir is required for non-SpaDiT runs.")
     for domain, checkpoint in (("source", source), ("target", target)):
         if checkpoint is None:
             continue
@@ -221,7 +227,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--fold", type=int, default=1)
     parser.add_argument("--sc-path")
     parser.add_argument("--spatial-path")
-    parser.add_argument("--output-dir", required=True)
+    parser.add_argument(
+        "--output-dir", help=f"Required except for SpaDiT, which defaults to {DEFAULT_SPADIT_EVALUATION_DIR}/calibration/<run>_fold<n>.",
+    )
     parser.add_argument(
         "--device", default=os.getenv("DEVICE") or "cpu", help="Fitting device (default: $DEVICE or cpu).",
     )

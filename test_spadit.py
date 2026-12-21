@@ -78,20 +78,24 @@ class SpaDiTTests(unittest.TestCase):
     def test_training_preparation_and_paired_report_match_plain_inference(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            for module in ("training", "prepare_observed_calibration", "inference"):
+                self.enterContext(patch(f"{module}.DEFAULT_SPADIT_EVALUATION_DIR", root))
             self.sc.write_h5ad(root / "sc.h5ad")
             self.st.write_h5ad(root / "st.h5ad")
             run = train_experiment(
-                "spadit", output_dir=root / "run", sc_path=root / "sc.h5ad",
+                "spadit", sc_path=root / "sc.h5ad",
                 spatial_path=root / "st.h5ad", device="cpu",
                 train_params=dict(n_splits=2, epochs=2, batch_size=3, hidden_size=8, depth=1,
                                   num_heads=2, diffusion_steps=3, make_plots=False, show_progress=False),
             )
-            calibration = root / "calibration"
-            prepare(["--source-run-dir", str(run), "--output-dir", str(calibration), "--device", "cpu"])
+            self.assertEqual(run, root / "dataset5_seed0")
+            calibration = root / "calibration" / "dataset5_seed0_fold1"
+            prepare(["--source-run-dir", str(run), "--device", "cpu"])
+            self.assertTrue((calibration / "calibration.json").is_file())
             options = dict(checkpoint_dir=run / "checkpoints", device="cpu", show_progress=False)
             plain = inference.run_inference(**options)
-            with patch.object(inference, "DEFAULT_SPADIT_EVALUATION_DIR", root):
-                scores = inference.run_inference(**options, calibration_dirs=[calibration])
+            self.assertTrue((run / "inference" / "prediction.csv").is_file())
+            scores = inference.run_inference(**options, calibration_dirs=[calibration])
             directory = root / "completion_metrics" / "dataset5_seed0_fold1"
             report = load_json(directory / "completion_summary.json")
             self.assertTrue((directory / "gene_metrics.csv").is_file())
