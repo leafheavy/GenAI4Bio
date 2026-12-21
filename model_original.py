@@ -1,4 +1,4 @@
-"""stDiff and IMD-T model definitions.
+"""Shared DiT components and stDiff, IMD-T and SpaDiT model definitions.
 
 The DiT blocks, initialisation, cosine schedule, reverse equations, IMD-T class
 conditioning, and SG operator are migrated from the two prior-work directories
@@ -105,17 +105,18 @@ class DiTBlock(nn.Module):
         feature_dim: int = 2000,
         mlp_ratio: float = 4.0,
         num_heads: int = 10,
+        norm_eps: float = 1e-6,
         **kwargs: Any,
     ) -> None:
         super().__init__()
         self.norm1 = nn.LayerNorm(
-            feature_dim, elementwise_affine=False, eps=1e-6
+            feature_dim, elementwise_affine=False, eps=norm_eps
         )
         self.attn = Attention2(
             feature_dim, num_heads=num_heads, qkv_bias=True, **kwargs
         )
         self.norm2 = nn.LayerNorm(
-            feature_dim, elementwise_affine=False, eps=1e-6
+            feature_dim, elementwise_affine=False, eps=norm_eps
         )
         mlp_hidden_dim = int(feature_dim * mlp_ratio)
         self.mlp = Mlp(
@@ -147,10 +148,10 @@ class DiTBlock(nn.Module):
 
 
 class FinalLayer(nn.Module):
-    def __init__(self, hidden_size: int, out_size: int) -> None:
+    def __init__(self, hidden_size: int, out_size: int, norm_eps: float = 1e-6) -> None:
         super().__init__()
         self.norm_final = nn.LayerNorm(
-            hidden_size, elementwise_affine=False, eps=1e-6
+            hidden_size, elementwise_affine=False, eps=norm_eps
         )
         self.linear = nn.Linear(hidden_size, out_size, bias=True)
         self.adaLN_modulation = nn.Sequential(
@@ -172,6 +173,9 @@ class _BaseDiT(nn.Module):
         num_heads: int,
         classes: int,
         mlp_ratio: float = 4.0,
+        *,
+        input_width: int | None = None,
+        norm_eps: float = 1e-6,
     ) -> None:
         super().__init__()
         if dit_type != "dit":
@@ -183,7 +187,7 @@ class _BaseDiT(nn.Module):
         self.classes = classes
         self.mlp_ratio = mlp_ratio
         self.dit_type = dit_type
-        self.in_layer = nn.Sequential(nn.Linear(input_size, hidden_size))
+        self.in_layer = nn.Sequential(nn.Linear(input_size, input_width or hidden_size))
         self.time_emb = TimestepEmbedder(hidden_size=hidden_size)
         self.blks = nn.ModuleList(
             [
@@ -191,11 +195,12 @@ class _BaseDiT(nn.Module):
                     hidden_size,
                     mlp_ratio=mlp_ratio,
                     num_heads=num_heads,
+                    norm_eps=norm_eps,
                 )
                 for _ in range(depth)
             ]
         )
-        self.out_layer = FinalLayer(hidden_size, input_size)
+        self.out_layer = FinalLayer(hidden_size, input_size, norm_eps=norm_eps)
 
     def _basic_initialise(self) -> None:
         def initialise(module: nn.Module) -> None:
@@ -215,8 +220,12 @@ class _BaseDiT(nn.Module):
         nn.init.constant_(self.out_layer.linear.weight, 0)
         nn.init.constant_(self.out_layer.linear.bias, 0)
 
-    def _denoise(self, x: torch.Tensor, condition: torch.Tensor) -> torch.Tensor:
+    def _denoise(
+        self, x: torch.Tensor, condition: torch.Tensor, extra_embedding: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         x = self.in_layer(x.float())
+        if extra_embedding is not None:
+            x = torch.cat((x, extra_embedding), dim=1)
         for block in self.blks:
             x = block(x, condition)
         return self.out_layer(x, condition)
@@ -265,6 +274,36 @@ class StDiffModel(_BaseDiT):
             raise ValueError("stDiff requires the masked expression condition y.")
         condition = self.time_emb(t) + self.cond_layer(y)
         return self._denoise(x, condition)
+
+
+class SpaDiTModel(_BaseDiT):
+    """Active DiT path from wenwenmin/SpaDiT, SpaDiT_NewCodeNewExamples.
+
+    Batch rows are genes. Project one ST profile and its matching SC profile
+    separately. The mean over all cells conditions every gene in the batch.
+    """
+
+    def __init__(
+        self, input_size: int, condition_size: int, gene_count: int, hidden_size: int,
+        depth: int, num_heads: int, mlp_ratio: float, dit_type: str = "dit",
+    ) -> None:
+        super().__init__(
+            input_size, 2 * hidden_size, depth, dit_type, num_heads, 0, mlp_ratio,
+            input_width=hidden_size, norm_eps=1e-4,
+        )
+        self.x_in_layer = nn.Linear(condition_size, hidden_size)
+        self.cond_layer_mlp = nn.Sequential(
+            nn.Linear(gene_count, hidden_size), nn.ReLU(),
+            nn.Linear(hidden_size, hidden_size), nn.ReLU(),
+            nn.Linear(hidden_size, 2 * hidden_size),
+        )
+        self._basic_initialise()
+
+    def forward(
+        self, x: torch.Tensor, t: torch.Tensor, y: torch.Tensor, sc_mean: torch.Tensor,
+    ) -> torch.Tensor:
+        condition = self.time_emb(t) + self.cond_layer_mlp(sc_mean)
+        return self._denoise(x, condition, self.x_in_layer(y))
 
 
 class IMDTModel(_BaseDiT):
@@ -316,6 +355,7 @@ def build_model(
     classes: int | None = None,
     mlp_ratio: float = 4.0,
     condition_size: int | None = None,
+    gene_count: int | None = None,
 ) -> nn.Module:
     method_key = method.strip().lower()
     common = dict(
@@ -332,13 +372,17 @@ def build_model(
             condition_size=condition_size,
             **common,
         )
+    if method_key == "spadit":
+        if not condition_size or not gene_count:
+            raise ValueError("SpaDiT requires the SC cell count and gene count.")
+        return SpaDiTModel(condition_size=condition_size, gene_count=gene_count, **common)
     if method_key == "imdt":
         if condition_size is not None:
             raise ValueError("condition_size is only supported by stDiff.")
         if classes is None or classes < 1:
             raise ValueError("IMD-T requires the number of scRNA Leiden classes.")
         return IMDTModel(classes=classes, **common)
-    raise ValueError("method must be 'stdiff' or 'imdt'.")
+    raise ValueError(f"Unknown method: {method!r}.")
 
 
 def betas_for_alpha_bar(
@@ -719,6 +763,7 @@ __all__ = [
     "FinalLayer",
     "IMDTModel",
     "NoiseScheduler",
+    "SpaDiTModel",
     "SpatialGraphSmoothing",
     "StDiffModel",
     "TimestepEmbedder",

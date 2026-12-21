@@ -1,4 +1,4 @@
-"""Training entry point shared by stDiff and IMD-T."""
+"""Training entry point shared by stDiff, IMD-T and SpaDiT."""
 
 from __future__ import annotations
 
@@ -46,6 +46,10 @@ from utils import (
 
 STDIFF_DEFAULT_LR = 0.00016046744893538737
 IMDT_DEFAULT_LR = 1e-6
+SPADIT_DEFAULTS = dict(
+    batch_size=64, hidden_size=256, depth=16, learning_rate=1e-4,
+    epochs=1000, diffusion_steps=100, model_seed=3407,
+)
 
 
 @dataclass(frozen=True)
@@ -79,16 +83,15 @@ class TrainSettings:
     ) -> "TrainSettings":
         architecture = resolve_attention_architecture(method, architecture)
         payload = dict(values or {})
-        if payload.get("batch_size") is None:
-            payload["batch_size"] = 8 if architecture == GENE_ATTENTION else cls.batch_size
-        if payload.get("hidden_size") is None:
-            payload["hidden_size"] = 256 if architecture == GENE_ATTENTION else cls.hidden_size
-        if payload.get("learning_rate") is None:
-            payload["learning_rate"] = (
-                STDIFF_DEFAULT_LR
-                if method.lower() == "stdiff"
-                else IMDT_DEFAULT_LR
-            )
+        defaults = SPADIT_DEFAULTS if method.lower() == "spadit" else dict(
+            batch_size=8 if architecture == GENE_ATTENTION else cls.batch_size,
+            hidden_size=256 if architecture == GENE_ATTENTION else cls.hidden_size,
+            learning_rate=STDIFF_DEFAULT_LR if method.lower() == "stdiff" else IMDT_DEFAULT_LR,
+            epochs=cls.epochs, diffusion_steps=cls.diffusion_steps, depth=cls.depth,
+        )
+        for key, default in defaults.items():
+            if payload.get(key) is None:
+                payload[key] = default
         unknown = set(payload) - set(cls.__dataclass_fields__)
         if unknown:
             raise TypeError(f"Unknown training parameters: {sorted(unknown)}")
@@ -99,6 +102,8 @@ class TrainSettings:
             raise ValueError("epochs must be positive.")
         if settings.batch_size < 1:
             raise ValueError("batch_size must be positive.")
+        if settings.depth < 1:
+            raise ValueError("depth must be positive.")
         return settings
 
 
@@ -120,13 +125,43 @@ def _plot_training_history(history: pd.DataFrame, *, output_path: Path) -> None:
     else:
         ax.plot(history["epoch"], history["loss"])
     ax.set_xlabel("Epoch")
-    ax.set_ylabel("Noise-prediction loss")
+    ax.set_ylabel("Training loss")
     ax.set_title("Training history")
     sns.despine(ax=ax)
     fig.tight_layout()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
+
+
+def _spadit_loss(
+    model: nn.Module, spatial: torch.Tensor, sc: torch.Tensor, sc_mean: torch.Tensor,
+) -> torch.Tensor:
+    """SpaDiT_NewCodeNewExamples x_pred objective on the observed gene fold."""
+    t = torch.rand(len(spatial), 1, device=spatial.device) * 0.90 + 0.05
+    state = torch.lerp(torch.randn_like(spatial), spatial, t)
+    sc_state = torch.lerp(torch.randn_like(sc), sc, t)
+    prediction = model(state, t[:, 0], sc_state, sc_mean)
+    # SparseWeightedLoss without a second entry mask. Raw zeros map to -1.
+    weights = 1.0 + 2.0 * (spatial > -1.0)
+    squared_error = (prediction - spatial).square()
+    # Both velocities subtract the same state and divide by the time remaining.
+    return (weights * squared_error * (0.7 + 0.3 / (1.0 - t).square())).sum() / weights.sum()
+
+
+def _diffusion_loss(
+    model: nn.Module, scheduler, expression: torch.Tensor, condition: torch.Tensor, mask: torch.Tensor | None,
+) -> torch.Tensor:
+    """stDiff masks observed genes. IMD-T trains on all genes."""
+    noise = torch.randn_like(expression)
+    timesteps = torch.randint(1, scheduler.num_timesteps, (len(expression),), device="cpu")
+    noisy = scheduler.add_noise(expression, noise, timesteps)
+    if mask is not None:
+        noisy = noisy * (1 - mask) + expression * mask
+    prediction = model(noisy, t=timesteps.to(expression.device), y=condition)
+    if mask is not None:
+        prediction, noise = prediction * (1 - mask), noise * (1 - mask)
+    return nn.functional.mse_loss(prediction, noise)
 
 
 def train_one_fold(
@@ -140,20 +175,26 @@ def train_one_fold(
     diffusion_steps: int,
     device: torch.device,
     show_progress: bool = True,
+    sc_mean: np.ndarray | None = None,
 ) -> tuple[list[dict[str, float | int]], torch.optim.Optimizer]:
-    """Run the original method-specific noise-prediction objective."""
+    """Run one gene fold with the method-specific objective."""
 
     method_key = method.lower()
-    if method_key not in {"stdiff", "imdt"}:
-        raise ValueError("method must be 'stdiff' or 'imdt'.")
-
-    noise_scheduler = build_noise_scheduler(method_key, diffusion_steps)
-    criterion = nn.MSELoss()
+    spadit = method_key == "spadit"
     model.to(device)
     optimizer = torch.optim.AdamW(
-        model.parameters(), lr=learning_rate, weight_decay=0
+        model.parameters(), lr=learning_rate, weight_decay=0.01 if spadit else 0
     )
-    mask_tensor = torch.as_tensor(mask, dtype=torch.float32, device=device)
+    if spadit:
+        if sc_mean is None:
+            raise ValueError("SpaDiT requires the per-gene mean of the complete SC reference.")
+        reference = torch.as_tensor(sc_mean, dtype=torch.float32, device=device)
+        lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=epochs, eta_min=learning_rate * 0.01,
+        )
+    else:
+        noise_scheduler = build_noise_scheduler(method_key, diffusion_steps)
+        mask_tensor = torch.as_tensor(mask, dtype=torch.float32, device=device) if method_key == "stdiff" else None
     history: list[dict[str, float | int]] = []
     epoch_iterator = (
         tqdm(range(epochs), ncols=100, desc=f"train {method_key}")
@@ -167,37 +208,12 @@ def train_one_fold(
         batch_count = 0
         for expression, condition in dataloader:
             expression = expression.float().to(device)
-            if method_key == "stdiff":
-                condition = condition.float().to(device)
-            else:
-                condition = condition.long().to(device)
-
-            noise = torch.randn_like(expression)
-            # Scheduler coefficients stay on CPU, matching the prior work.
-            timesteps = torch.randint(
-                1, diffusion_steps, (expression.shape[0],), device="cpu"
-            ).long()
-            noisy = noise_scheduler.add_noise(expression, noise, timesteps)
-
-            if method_key == "stdiff":
-                model_input = noisy * (1 - mask_tensor) + expression * mask_tensor
-            else:
-                # IMD-T intentionally trains on all genes; fold mask is not in its loss.
-                model_input = noisy
-
+            condition = condition.to(device, dtype=torch.long if method_key == "imdt" else torch.float32)
             optimizer.zero_grad(set_to_none=True)
-            noise_prediction = model(
-                model_input,
-                t=timesteps.to(device),
-                y=condition,
-            )
-            if method_key == "stdiff":
-                loss = criterion(
-                    noise * (1 - mask_tensor),
-                    noise_prediction * (1 - mask_tensor),
-                )
+            if spadit:
+                loss = _spadit_loss(model, expression, condition, reference)
             else:
-                loss = criterion(noise_prediction, noise)
+                loss = _diffusion_loss(model, noise_scheduler, expression, condition, mask_tensor)
 
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -207,10 +223,12 @@ def train_one_fold(
 
         if batch_count == 0:
             raise RuntimeError("The training DataLoader produced no batches.")
+        if spadit:
+            lr_scheduler.step()
         epoch_loss /= batch_count
         history.append({"epoch": epoch + 1, "loss": epoch_loss})
         if show_progress:
-            epoch_iterator.set_postfix_str(f"noise loss:{epoch_loss:.5f}")
+            epoch_iterator.set_postfix_str(f"loss:{epoch_loss:.5f}")
 
     return history, optimizer
 
@@ -258,8 +276,6 @@ def train_experiment(
     """Train all gene folds and save portable, structured checkpoints."""
 
     method_key = method.strip().lower()
-    if method_key not in {"stdiff", "imdt"}:
-        raise ValueError("method must be 'stdiff' or 'imdt'.")
     architecture = resolve_attention_architecture(method_key, architecture)
     settings_values = dict(train_params or {})
     settings_values.setdefault("split_seed", seed)
@@ -361,11 +377,25 @@ def train_experiment(
             "imdt_default_repaint": False if method_key == "imdt" else None,
         },
     }
+    if method_key == "spadit":
+        experiment["model"].update(
+            input_size=prepared.spatial_array.shape[0],
+            condition_size=prepared.seq_array.shape[0],
+            gene_count=len(prepared.genes),
+        )
+        experiment["algorithm_notes"] = {
+            "variant": "SpaDiT_NewCodeNewExamples",
+            "upstream": "https://github.com/wenwenmin/SpaDiT/tree/7d86345357f7eb3e7820f08a0328ab67b4a05959/SpaDiT_NewCodeNewExamples",
+            "sample_axis": "genes",
+            "training_target": "observed_st_gene_profiles_all_spots",
+            "objective": "sparse_weighted_x_pred_without_entry_mask",
+            "sampler": "x_pred_euler_noise_to_data",
+        }
     save_json(experiment, run_dir / "experiment.json")
 
     all_history: list[dict[str, float | int | str]] = []
     for fold in folds:
-        # The original scripts reset model/CUDA seeds to 1202 for every fold.
+        # Reset model/CUDA seeds for every fold.
         set_seed(settings.model_seed, deterministic=settings.deterministic)
         fold_data = build_fold_data(prepared, fold, method=method_key)
         train_loader = get_data_loader(
@@ -376,16 +406,7 @@ def train_experiment(
             seed=settings.model_seed,
             num_workers=settings.num_workers,
         )
-        model = build_model(
-            method_key,
-            input_size=prepared.spatial_array.shape[1],
-            hidden_size=settings.hidden_size,
-            depth=settings.depth,
-            num_heads=settings.num_heads,
-            classes=classes,
-            mlp_ratio=settings.mlp_ratio,
-            architecture=architecture,
-        )
+        model = build_model(method_key, **experiment["model"])
         history, optimizer = train_one_fold(
             model,
             train_loader,
@@ -396,6 +417,7 @@ def train_experiment(
             diffusion_steps=settings.diffusion_steps,
             device=resolved_device,
             show_progress=settings.show_progress,
+            sc_mean=fold_data.spatial_condition.mean(axis=0) if method_key == "spadit" else None,
         )
         for record in history:
             all_history.append(
@@ -428,12 +450,12 @@ def train_experiment(
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Train migrated stDiff or IMD-T")
-    parser.add_argument("--method", choices=("stdiff", "imdt"), required=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--method", type=str.lower, choices=("stdiff", "imdt", "spadit"), required=True)
     parser.add_argument(
         "--architecture",
         choices=(GENE_ATTENTION, BATCH_ATTENTION),
-        help="Default: gene_attention for stDiff, batch_attention for IMD-T.",
+        help="Default: gene_attention for stDiff, batch_attention for IMD-T and SpaDiT.",
     )
     parser.add_argument("--dataset", default="dataset5")
     parser.add_argument("--data-root", default=str(DEFAULT_DATA_ROOT))
@@ -442,14 +464,15 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--device", default=None)
     parser.add_argument(
-        "--batch-size", type=int, help="Default: 8 for gene attention, 512 otherwise."
+        "--batch-size", type=int, help="Default: 64 genes for SpaDiT, 8 for gene attention, 512 otherwise."
     )
     parser.add_argument(
-        "--hidden-size", type=int, help="Default: 256 for gene attention, 1024 otherwise."
+        "--hidden-size", type=int, help="Default: 256 for SpaDiT and gene attention, 1024 otherwise."
     )
     parser.add_argument("--heads", type=int, default=16)
-    parser.add_argument("--steps", type=int, default=1500)
-    parser.add_argument("--epochs", type=int, default=900)
+    parser.add_argument("--depth", type=int, help="Default: 16 for SpaDiT, 6 otherwise.")
+    parser.add_argument("--steps", type=int, help="Default: 100 for SpaDiT, 1500 otherwise.")
+    parser.add_argument("--epochs", type=int, help="Default: 1000 for SpaDiT, 900 otherwise.")
     parser.add_argument("--learning-rate", type=float, default=None)
     parser.add_argument(
         "--augment-source",
@@ -486,6 +509,7 @@ def main() -> None:
             "batch_size": args.batch_size,
             "hidden_size": args.hidden_size,
             "num_heads": args.heads,
+            "depth": args.depth,
             "diffusion_steps": args.steps,
             "epochs": args.epochs,
             "learning_rate": args.learning_rate,

@@ -1,11 +1,11 @@
-"""Checkpoint-only inference for stDiff and IMD-T, with paired stDiff calibration evaluation."""
+"""Checkpoint inference and paired calibration evaluation for prior-work models."""
 
 from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -52,6 +52,7 @@ from utils import (
 
 
 DEFAULT_STDIFF_EVALUATION_DIR = Path("results/stDiff_evaluation_full_test")
+DEFAULT_SPADIT_EVALUATION_DIR = Path("results/spaDiT_evaluation_full_test")
 
 
 def model_sample(
@@ -141,6 +142,36 @@ def sample_stdiff(
             )
             x_t = x_t * (1.0 - mask_tensor) + mask_tensor * gt_tensor
     return x_t.detach().cpu().numpy()
+
+
+@torch.no_grad()
+def sample_spadit(
+    model: torch.nn.Module, sc: np.ndarray, missing: np.ndarray, *,
+    device: torch.device, batch_size: int, num_steps: int, seed: int,
+    show_progress: bool = True, progress_label: str = "SpaDiT sampling",
+) -> np.ndarray:
+    """Predict complete ST profiles from SC alone, returning [spots, missing genes]."""
+    if batch_size < 1 or num_steps < 1:
+        raise ValueError("SpaDiT batch size and sampling steps must be positive.")
+    model.eval()
+    profiles = torch.as_tensor(sc[:, missing].T, dtype=torch.float32, device=device)
+    mean = torch.as_tensor(sc.mean(axis=0), dtype=torch.float32, device=device)
+    state = torch.randn(
+        (len(missing), model.input_size), device=device,
+        generator=torch.Generator(device=device).manual_seed(seed),
+    )
+    # The training path is z(t) = (1-t) noise + t data. Euler integration of
+    # (x_pred - z)/(1-t) on a uniform grid gives weight 1/(num_steps-step).
+    for step in tqdm(range(num_steps), disable=not show_progress, desc=progress_label):
+        t = torch.full((len(missing),), step / num_steps, device=device)
+        for start in range(0, len(missing), batch_size):
+            rows = slice(start, start + batch_size)
+            endpoint = model(state[rows], t[rows], profiles[rows], mean)
+            state[rows].lerp_(endpoint, 1.0 / (num_steps - step))
+    prediction = state.T.cpu().numpy()
+    if not np.isfinite(prediction).all():
+        raise FloatingPointError("Nonfinite SpaDiT prediction.")
+    return prediction
 
 
 def _extract_into_tensor(
@@ -350,16 +381,19 @@ def _fold_from_record(record: Mapping[str, Any]) -> GeneFold:
 
 
 @dataclass(frozen=True)
-class StDiffCalibration:
+class FoldCalibration:
     adapter: ObservedCalibrationAdapter | None
     spots: np.ndarray
     report: dict
 
 
-def _load_stdiff_calibrations(
+StDiffCalibration = FoldCalibration  # Compatibility with existing stDiff experiments.
+
+
+def _load_fold_calibrations(
     directories: Sequence[str | Path], method: str, *,
     folds: Sequence[GeneFold], data_info: dict, num_spots: int,
-) -> dict[int, StDiffCalibration]:
+) -> dict[int, FoldCalibration]:
     by_fold = {fold.fold: fold for fold in folds}
     genes = np.asarray(data_info["genes"])
     calibrations = {}
@@ -372,14 +406,14 @@ def _load_stdiff_calibrations(
             not isinstance(fold_number, int) or isinstance(fold_number, bool)
             or fold_number not in by_fold or fold_number in calibrations
         ):
-            raise ValueError(f"Unknown or duplicate stDiff fold {fold_number!r} in {artifact}.")
+            raise ValueError(f"Unknown or duplicate fold {fold_number!r} in {artifact}.")
         fold = by_fold[fold_number]
         missing = fold.test_indices
         if (
             not 0 < len(missing) < len(genes) or np.any((missing < 0) | (missing >= len(genes)))
             or len(np.unique(missing)) != len(missing) or tuple(genes[missing]) != fold.test_genes
         ):
-            raise ValueError(f"Invalid missing gene list for stDiff fold {fold_number}.")
+            raise ValueError(f"Invalid missing gene list for fold {fold_number}.")
         protocol = metadata.get("target_spot_protocol", TARGET_HELD_OUT_SPOTS)
         if protocol == TARGET_ALL_SPOTS:
             spots = np.arange(num_spots)
@@ -399,7 +433,7 @@ def _load_stdiff_calibrations(
             target_spot_protocol=protocol, test_indices=spots,
         )
         adapter, parameters = definition.read_selected(metadata)
-        calibrations[fold_number] = StDiffCalibration(adapter, spots, {
+        calibrations[fold_number] = FoldCalibration(adapter, spots, {
             "calibration_file": str(artifact),
             "calibration_artifact_method": metadata["method"],
             "target_spot_protocol": protocol,
@@ -410,15 +444,20 @@ def _load_stdiff_calibrations(
 
 def _evaluate_stdiff_completion(
     model: torch.nn.Module, scheduler: NoiseScheduler, fold: GeneFold, data: FoldData,
-    calibration: StDiffCalibration, *, seed: int, batch_size: int, num_workers: int,
+    calibration: FoldCalibration, *, seed: int, batch_size: int, num_workers: int,
     num_steps: int, device: torch.device, show_progress: bool,
 ) -> tuple[dict, list[pd.DataFrame]]:
-    spots, adapter = calibration.spots, calibration.adapter
-    missing = fold.test_indices
-    truth = unit_expression(data.spatial_expression[np.ix_(spots, missing)])
-    observed = data.spatial_condition[spots]
+    observed = data.spatial_condition[calibration.spots]
 
-    def sample_and_score(values, output_calibration, method):
+    def predict(adapter, method):
+        values = observed
+        if adapter is not None:
+            keep = data.mask.astype(bool)
+            values = observed.copy()
+            mapped = adapter.inverse_condition(torch.from_numpy(observed[:, keep]))
+            if not torch.isfinite(mapped).all():
+                raise FloatingPointError(f"Nonfinite calibrated stDiff inputs for fold {fold.fold}.")
+            values[:, keep] = mapped.numpy()
         loader = get_data_loader(
             values, values, batch_size=batch_size, is_shuffle=False, seed=seed, num_workers=num_workers,
         )
@@ -428,24 +467,27 @@ def _evaluate_stdiff_completion(
             num_steps=num_steps, sample_shape=values.shape, show_progress=show_progress,
             generator=torch.Generator(device=device).manual_seed(seed),
             progress_label=f"Fold {fold.fold}, {method}",
-        )[:, missing]
-        if output_calibration is not None:
-            prediction = output_calibration.forward_condition(prediction)
+        )[:, fold.test_indices]
+        return adapter.forward_condition(prediction) if adapter is not None else prediction
+
+    return _paired_completion(fold, data, calibration, seed, predict)
+
+
+def _paired_completion(
+    fold: GeneFold, data: FoldData, calibration: FoldCalibration, seed: int,
+    predict: Callable[[ObservedCalibrationAdapter | None, str], np.ndarray],
+) -> tuple[dict, list[pd.DataFrame]]:
+    spots, adapter = calibration.spots, calibration.adapter
+    truth = unit_expression(data.spatial_expression[np.ix_(spots, fold.test_indices)])
+
+    def sample_and_score(mapping, method):
+        prediction = predict(mapping, method)
         if not np.isfinite(prediction).all():
-            raise FloatingPointError(f"Nonfinite stDiff predictions for fold {fold.fold}, {method}.")
+            raise FloatingPointError(f"Nonfinite predictions for fold {fold.fold}, {method}.")
         return score_completion(truth, unit_expression(prediction), genes=fold.test_genes)
 
-    identity = sample_and_score(observed, None, "source_identity")
-    calibrated = identity
-    if adapter is not None:
-        keep = data.mask.astype(bool)
-        condition = observed.copy()
-        mapped = adapter.inverse_condition(torch.from_numpy(observed[:, keep]))
-        if not torch.isfinite(mapped).all():
-            raise FloatingPointError(f"Nonfinite calibrated stDiff inputs for fold {fold.fold}.")
-        # Keep the missing-gene placeholders and reuse the observed SC values for both inputs.
-        condition[:, keep] = mapped.numpy()
-        calibrated = sample_and_score(condition, adapter, "source_mmd")
+    identity = sample_and_score(None, "source_identity")
+    calibrated = sample_and_score(adapter, "source_mmd") if adapter is not None else identity
 
     scores_by_method = {"source_identity": identity, "source_mmd": calibrated}
     report = {
@@ -455,17 +497,57 @@ def _evaluate_stdiff_completion(
         "evaluated_spot_indices": spots.tolist(),
         "missing_genes": list(fold.test_genes),
         **calibration.report,
-        "by_method": [
-            {"method": method, "mse": mse, "gene_metrics": summarize_gene_metrics(scores)}
-            for method, (mse, scores) in scores_by_method.items()
-        ],
-        "paired_source_mmd_vs_identity": completion_improvement(calibrated, identity),
+        **_completion_statistics(scores_by_method),
     }
     tables = [
         scores.assign(fold=fold.fold, method=method).reset_index()
         for method, (_, scores) in scores_by_method.items()
     ]
     return report, tables
+
+
+def _completion_statistics(by_method: Mapping[str, tuple[float, pd.DataFrame]]) -> dict:
+    return {
+        "by_method": [
+            {"method": name, "mse": mse, "gene_metrics": summarize_gene_metrics(scores)}
+            for name, (mse, scores) in by_method.items()
+        ],
+        "paired_source_mmd_vs_identity": completion_improvement(
+            by_method["source_mmd"], by_method["source_identity"],
+        ),
+    }
+
+
+def _combined_statistics(reports: list[dict], scores: pd.DataFrame) -> dict:
+    """Pool squared errors by entry count and pair gene scores within each fold."""
+    counts = [r["evaluated_spots"] * len(r["missing_genes"]) for r in reports]
+    mse = pd.DataFrame([{row["method"]: row["mse"] for row in r["by_method"]} for r in reports])
+    metrics = scores.set_index(["method", "fold", "gene"])
+    return _completion_statistics({
+        name: (float(np.average(mse[name], weights=counts)), metrics.loc[name])
+        for name in mse
+    })
+
+
+def _evaluate_spadit_completion(
+    model: torch.nn.Module, fold: GeneFold, data: FoldData, calibration: FoldCalibration,
+    *, seed: int, batch_size: int, num_steps: int, device: torch.device, show_progress: bool,
+) -> tuple[dict, list[pd.DataFrame]]:
+    def predict(adapter, method):
+        # Both the gene profile and the global condition come from the same
+        # SC reference. The trained decoder already predicts in ST coordinates.
+        sc = data.spatial_condition
+        if adapter is not None:
+            sc = adapter.forward_condition(sc)
+            if not np.isfinite(sc).all():
+                raise FloatingPointError(f"Nonfinite calibrated SC inputs for fold {fold.fold}.")
+        prediction = sample_spadit(
+            model, sc, fold.test_indices, device=device, batch_size=batch_size, num_steps=num_steps,
+            seed=seed, show_progress=show_progress, progress_label=f"Fold {fold.fold}, {method}",
+        )
+        return prediction[calibration.spots]
+
+    return _paired_completion(fold, data, calibration, seed, predict)
 
 
 def _save_completion_report(destination: Path, method: str, summary: dict, scores: pd.DataFrame) -> None:
@@ -494,7 +576,7 @@ def run_inference(
     calibration_dirs: Sequence[str | Path] = (),
     calibration_method: str = DEFAULT_CALIBRATION_METHOD,
 ) -> pd.DataFrame:
-    """Generate predictions, or evaluate paired stDiff completion on prepared folds."""
+    """Generate predictions, or evaluate paired completion on prepared folds."""
 
     checkpoints_path = Path(checkpoint_dir).expanduser().resolve()
     training_dir = checkpoints_path.parent
@@ -511,9 +593,12 @@ def run_inference(
     method = str(experiment["method"]).lower()
     preprocessing = experiment.get("preprocessing", LEGACY_PREPROCESSING)
     if calibration_dirs and (
-        method != "stdiff" or preprocessing != GENE_LOCAL_PREPROCESSING or calibration_method not in CALIBRATION_METHODS
+        method not in ("stdiff", "spadit") or preprocessing != GENE_LOCAL_PREPROCESSING
+        or calibration_method not in CALIBRATION_METHODS
     ):
-        raise ValueError("Paired evaluation requires gene-local stDiff checkpoints and a pointwise calibration.")
+        raise ValueError("Paired evaluation requires gene-local stDiff or SpaDiT and a pointwise calibration.")
+    if method == "spadit" and use_repaint:
+        raise ValueError("RePaint is only available for IMD-T.")
     settings = experiment["settings"]
     # Runs created before this setting always augmented the source.
     augment_source = settings.get("augment_source", True)
@@ -548,7 +633,7 @@ def run_inference(
     folds = [_fold_from_record(record) for record in fold_records]
     calibrations = {}
     if calibration_dirs:
-        calibrations = _load_stdiff_calibrations(
+        calibrations = _load_fold_calibrations(
             calibration_dirs, calibration_method, folds=folds, data_info=data_info,
             num_spots=len(prepared.spatial_array),
         )
@@ -556,7 +641,7 @@ def run_inference(
         checkpoint_files = [checkpoints_path / f"fold_{fold.fold:02d}.pt" for fold in folds]
         for checkpoint_file in checkpoint_files:
             if not checkpoint_file.is_file():
-                raise FileNotFoundError(f"Required stDiff checkpoint not found: {checkpoint_file}")
+                raise FileNotFoundError(f"Required {method} checkpoint not found: {checkpoint_file}")
     else:
         checkpoint_files = sorted(checkpoints_path.glob("fold_*.pt"))
         if len(checkpoint_files) != len(folds):
@@ -567,7 +652,8 @@ def run_inference(
     destination = Path(output_dir or (training_dir / "inference"))
     fold_destinations = {}
     if calibrations and output_dir is None:
-        root = DEFAULT_STDIFF_EVALUATION_DIR / "completion_metrics"
+        evaluation_root = DEFAULT_SPADIT_EVALUATION_DIR if method == "spadit" else DEFAULT_STDIFF_EVALUATION_DIR
+        root = evaluation_root / "completion_metrics"
         dataset, split_seed = experiment["dataset"], settings["split_seed"]
         fold_destinations = {
             fold.fold: ensure_output_dir(
@@ -584,7 +670,7 @@ def run_inference(
         if method == "imdt"
         else None
     )
-    loader_batch_size = int(batch_size or settings["batch_size"])
+    loader_batch_size = int(settings["batch_size"] if batch_size is None else batch_size)
     num_workers = int(settings["num_workers"])
     diffusion_steps = int(settings["diffusion_steps"])
 
@@ -595,7 +681,7 @@ def run_inference(
     for fold, checkpoint_file in zip(folds, checkpoint_files):
         checkpoint = torch.load(
             checkpoint_file,
-            map_location=resolved_device,
+            map_location="cpu",
             weights_only=False,
         )
         if int(checkpoint["fold"]) != fold.fold:
@@ -613,35 +699,42 @@ def run_inference(
         run_architecture = architecture
 
         fold_data = build_fold_data(prepared, fold, method=method)
-        if calibrations and (
+        if (calibrations or method == "spadit") and (
             not np.array_equal(checkpoint.get("mask"), fold_data.mask)
             or not np.array_equal(checkpoint.get("test_indices"), fold.test_indices)
             or checkpoint.get("epoch") != settings["epochs"]
             or checkpoint_settings.get("diffusion_steps") != diffusion_steps
         ):
             raise ValueError(f"Checkpoint training settings or gene mask differ in {checkpoint_file}.")
-        model = build_model(
-            method,
-            input_size=int(model_config["input_size"]),
-            hidden_size=int(model_config["hidden_size"]),
-            depth=int(model_config["depth"]),
-            num_heads=int(model_config["num_heads"]),
-            classes=int(model_config["classes"]),
-            mlp_ratio=float(model_config["mlp_ratio"]),
-            architecture=architecture,
-        ).to(resolved_device)
+        if method == "spadit" and checkpoint["model_config"] != model_config:
+            raise ValueError(f"SpaDiT model configuration differs in {checkpoint_file}.")
+        model = build_model(method, **dict(model_config, architecture=architecture)).to(resolved_device)
         model.load_state_dict(checkpoint["model_state_dict"], strict=True)
-        scheduler = build_noise_scheduler(method, diffusion_steps)
+        del checkpoint
         checkpoint_hashes[checkpoint_file.name] = sha256_file(checkpoint_file)
 
+        options = dict(
+            seed=inference_seed + fold.fold - 1, batch_size=loader_batch_size, num_steps=diffusion_steps,
+            device=resolved_device, show_progress=show_progress,
+        )
+        scheduler = None if method == "spadit" else build_noise_scheduler(method, diffusion_steps)
         if calibrations:
-            fold_report, tables = _evaluate_stdiff_completion(
-                model, scheduler, fold, fold_data, calibrations[fold.fold], seed=inference_seed + fold.fold - 1,
-                batch_size=loader_batch_size, num_workers=num_workers, num_steps=diffusion_steps,
-                device=resolved_device, show_progress=show_progress,
-            )
+            if method == "spadit":
+                fold_report, tables = _evaluate_spadit_completion(
+                    model, fold, fold_data, calibrations[fold.fold], **options,
+                )
+            else:
+                fold_report, tables = _evaluate_stdiff_completion(
+                    model, scheduler, fold, fold_data, calibrations[fold.fold], num_workers=num_workers, **options,
+                )
             completion_reports.append(fold_report)
             completion_tables.extend(tables)
+            continue
+
+        if method == "spadit":
+            all_predictions[:, fold.test_indices] = sample_spadit(
+                model, fold_data.spatial_condition, fold.test_indices, **options,
+            )
             continue
 
         inference_loader = get_data_loader(
@@ -711,6 +804,9 @@ def run_inference(
             "diffusion_steps": diffusion_steps,
             "prediction_range": [0, 1],
         }
+        if method == "spadit":
+            summary["calibration_scope"] = "sc_input_only"
+            summary["algorithm_notes"] = experiment["algorithm_notes"]
         if fold_destinations:
             for report in completion_reports:
                 fold_number = report["fold"]
@@ -743,12 +839,13 @@ def run_inference(
                 fold_scores = scores.loc[scores["fold"] == fold_number].drop(columns="fold").assign(target_seed=pd.NA)
                 _save_completion_report(fold_destinations[fold_number], calibration_method, fold_summary, fold_scores)
         else:
+            summary["overall"] = _combined_statistics(completion_reports, scores)
             _save_completion_report(
                 destination, calibration_method, dict(summary, folds=completion_reports), scores,
             )
         return scores
 
-    prediction = (all_predictions + 1.0) / 2.0
+    prediction = unit_expression(all_predictions) if method == "spadit" else (all_predictions + 1.0) / 2.0
     prediction_frame = pd.DataFrame(
         prediction,
         index=adata_spatial.obs_names.copy(),
@@ -788,13 +885,13 @@ def run_inference(
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run checkpoint-only migrated stDiff/IMD-T inference"
+        description=__doc__
     )
     parser.add_argument("--checkpoint-dir", required=True)
     parser.add_argument(
         "--output-dir",
-        help=f"Write combined paired reports here instead of per-fold reports under "
-             f"./{DEFAULT_STDIFF_EVALUATION_DIR.as_posix()}/completion_metrics/. "
+        help="Combine selected folds here. Default paired reports go under "
+             "results/{stDiff,spaDiT}_evaluation_full_test/completion_metrics/. "
              "Also overrides the training run's inference/ directory for regular inference.",
     )
     parser.add_argument("--sc-path", default=None)
@@ -802,7 +899,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", default=None)
     parser.add_argument("--seed", type=int, default=1202)
     parser.add_argument("--batch-size", type=int, default=None)
-    parser.add_argument("--completion-metrics", action="store_true", help="Evaluate uncalibrated and calibrated stDiff.")
+    parser.add_argument(
+        "--completion-metrics", action="store_true",
+        help="Compare frozen predictions with calibration (stDiff: ST input/output, SpaDiT: SC input only).",
+    )
     parser.add_argument("--calibration-dir", nargs="+", help="Prepared calibration directories, one per evaluated fold.")
     parser.add_argument(
         "--calibration-method", "--calibration_method", choices=tuple(CALIBRATION_METHODS),
@@ -844,5 +944,6 @@ __all__ = [
     "repaint_inject",
     "run_inference",
     "sample_imdt",
+    "sample_spadit",
     "sample_stdiff",
 ]

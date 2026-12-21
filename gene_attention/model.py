@@ -22,6 +22,7 @@ Attention2 = _SOURCE.Attention2
 DiTBlock = _SOURCE.DiTBlock
 FinalLayer = _SOURCE.FinalLayer
 IMDTModel = _SOURCE.IMDTModel
+SpaDiTModel = _SOURCE.SpaDiTModel
 NoiseScheduler = _SOURCE.NoiseScheduler
 SpatialGraphSmoothing = _SOURCE.SpatialGraphSmoothing
 TimestepEmbedder = _SOURCE.TimestepEmbedder
@@ -200,14 +201,14 @@ class StDiffModel(nn.Module):
 
 def resolve_attention_architecture(method: str, architecture: str | None = None) -> str:
     method = method.strip().lower()
-    if method not in {"stdiff", "imdt"}:
-        raise ValueError("method must be 'stdiff' or 'imdt'.")
+    if method not in {"stdiff", "imdt", "spadit"}:
+        raise ValueError(f"Unknown method: {method!r}.")
     if architecture is None:
         return GENE_ATTENTION if method == "stdiff" else BATCH_ATTENTION
     if architecture not in {GENE_ATTENTION, BATCH_ATTENTION}:
         raise ValueError(f"Unknown attention architecture: {architecture!r}.")
-    if method == "imdt" and architecture != BATCH_ATTENTION:
-        raise ValueError("Gene attention is supported for stDiff only.")
+    if method != "stdiff" and architecture != BATCH_ATTENTION:
+        raise ValueError(f"{method} requires {BATCH_ATTENTION}.")
     return architecture
 
 
@@ -244,6 +245,7 @@ def build_model(
     mlp_ratio: float = 4.0,
     condition_size: int | None = None,
     architecture: str | None = None,
+    gene_count: int | None = None,
 ) -> nn.Module:
     if resolve_attention_architecture(method, architecture) == GENE_ATTENTION:
         return StDiffModel(
@@ -264,6 +266,7 @@ def build_model(
         classes=classes,
         mlp_ratio=mlp_ratio,
         condition_size=condition_size,
+        gene_count=gene_count,
     )
 
 
@@ -280,6 +283,7 @@ __all__ = [
     "GeneFinalLayer",
     "IMDTModel",
     "NoiseScheduler",
+    "SpaDiTModel",
     "SpatialGraphSmoothing",
     "StDiffModel",
     "TimestepEmbedder",

@@ -69,15 +69,15 @@ def prepare(args: argparse.Namespace) -> Path:
     if tuple(source_info["genes"]) != genes or mask.shape != (len(genes),) or not mask.any() or mask.all():
         raise ValueError("The source checkpoint must contain the expected genes and a partial mask.")
     source_preprocessing = source.get("preprocessing")
-    if source.get("method") == "stdiff":
+    if source.get("method") in ("stdiff", "spadit"):
         experiment = load_json(source_run / "experiment.json")
-        if experiment.get("method") != "stdiff" or source.get("epoch") != experiment["settings"]["epochs"]:
-            raise ValueError("Observed calibration requires a completed stDiff fold checkpoint.")
+        if experiment.get("method") != source["method"] or source.get("epoch") != experiment["settings"]["epochs"]:
+            raise ValueError(f"Observed calibration requires a completed {source['method']} fold checkpoint.")
         source_preprocessing = experiment.get("preprocessing")
     for domain, checkpoint in (("source", source), ("target", target)):
         if checkpoint is None:
             continue
-        methods = ("source_flow", "stdiff") if domain == "source" else ("source_flow",)
+        methods = ("source_flow", "stdiff", "spadit") if domain == "source" else ("source_flow",)
         preprocessing = source_preprocessing if domain == "source" else checkpoint.get("preprocessing")
         if (
             checkpoint.get("method") not in methods
@@ -213,7 +213,7 @@ def prepare(args: argparse.Namespace) -> Path:
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source-run-dir", required=True, help="Source Flow or stDiff training run.")
+    parser.add_argument("--source-run-dir", required=True, help="Source Flow, stDiff or SpaDiT training run.")
     parser.add_argument(
         "--target-run-dir",
         help="Use the ST reference's spot protocol. Omit to calibrate on all ST spots.",

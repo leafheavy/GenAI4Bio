@@ -1,4 +1,4 @@
-"""Data loading and preprocessing shared by stDiff and IMD-T.
+"""Data loading and preprocessing shared by stDiff, IMD-T and SpaDiT.
 
 New runs use a gene-local transformation so hidden genes cannot alter visible
 inputs. The prior per-spot transformation remains available for old checkpoints.
@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
 
-import anndata as ad
 import numpy as np
 import scanpy as sc
 import scipy.sparse as sp
@@ -232,7 +231,7 @@ def validate_pair(
     *,
     require_spatial_coords: bool = False,
 ) -> None:
-    """Validate the identity and numerical assumptions made by both methods."""
+    """Validate shared identity and numerical assumptions."""
 
     for name, adata in (("scRNA", adata_seq), ("spatial", adata_spatial)):
         if adata.X.ndim != 2:
@@ -349,8 +348,10 @@ def preprocess_pair(
     """Preprocess both domains, optionally adding perturbed source copies."""
 
     method_key = method.strip().lower()
-    if method_key not in {"stdiff", "imdt"}:
-        raise ValueError("method must be 'stdiff' or 'imdt'.")
+    if method_key not in {"stdiff", "imdt", "spadit"}:
+        raise ValueError(f"Unknown method: {method!r}.")
+    if method_key == "spadit" and preprocessing != GENE_LOCAL_PREPROCESSING:
+        raise ValueError("SpaDiT requires gene-local preprocessing.")
     if preprocessing not in {GENE_LOCAL_PREPROCESSING, LEGACY_PREPROCESSING}:
         raise ValueError(f"Unknown preprocessing mode: {preprocessing!r}.")
 
@@ -444,27 +445,33 @@ def build_fold_data(prepared: PreparedData, fold: GeneFold, *, method: str) -> F
     mask = np.ones((gene_count,), dtype=np.float32)
     mask[fold.test_indices] = 0.0
 
-    seq_masked = prepared.seq_array * mask
-    spatial_masked = prepared.spatial_array * mask
     seq_diffusion = prepared.seq_array * 2.0 - 1.0
     spatial_diffusion = prepared.spatial_array * 2.0 - 1.0
-    seq_masked = seq_masked * 2.0 - 1.0
-    spatial_masked = spatial_masked * 2.0 - 1.0
+    spatial_masked = prepared.spatial_array * mask * 2.0 - 1.0
 
-    if method_key == "stdiff":
-        train_condition = seq_masked
+    if method_key == "spadit":
+        # A sample is a gene. Only observed ST profiles may be training targets.
+        # All SC profiles are available, including the genes missing from ST.
+        keep = mask.astype(bool)
+        train_expression = spatial_diffusion[:, keep].T
+        train_condition = seq_diffusion[:, keep].T
+        spatial_condition = seq_diffusion
+    elif method_key == "stdiff":
+        train_expression = seq_diffusion
+        train_condition = prepared.seq_array * mask * 2.0 - 1.0
         spatial_condition = spatial_masked
     elif method_key == "imdt":
         if prepared.seq_labels is None or prepared.spatial_labels is None:
             raise ValueError("IMD-T requires Leiden labels from preprocess_pair().")
+        train_expression = seq_diffusion
         train_condition = prepared.seq_labels
         spatial_condition = prepared.spatial_labels
     else:
-        raise ValueError("method must be 'stdiff' or 'imdt'.")
+        raise ValueError(f"Unknown method: {method!r}.")
 
     return FoldData(
         mask=mask,
-        train_expression=seq_diffusion,
+        train_expression=train_expression,
         train_condition=train_condition,
         spatial_expression=spatial_diffusion,
         spatial_condition=spatial_condition,
