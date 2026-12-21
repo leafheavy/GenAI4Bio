@@ -33,6 +33,7 @@ try:
         sample_remask_split,
     )
     from .source_flow import (
+        MISSING_ONLY_FLOW,
         build_source_flow_model,
         conditional_flow_matching_loss,
         evaluate_flow_imputation,
@@ -40,6 +41,7 @@ try:
         freeze_source_flow_model,
         load_source_flow_run,
         require_flow_performance,
+        source_flow_mode,
     )
 except ImportError:
     from initialization_adaptation import (
@@ -53,6 +55,7 @@ except ImportError:
         sample_remask_split,
     )
     from source_flow import (
+        MISSING_ONLY_FLOW,
         build_source_flow_model,
         conditional_flow_matching_loss,
         evaluate_flow_imputation,
@@ -60,6 +63,7 @@ except ImportError:
         freeze_source_flow_model,
         load_source_flow_run,
         require_flow_performance,
+        source_flow_mode,
     )
 
 
@@ -394,6 +398,10 @@ def _load_target_flow_checkpoint(
         raise ValueError("Target-flow checkpoint preprocessing differs from source run.")
     if checkpoint["condition_mode"] != condition_mode:
         raise ValueError("Target-flow checkpoint condition mode differs from the CLI.")
+    if source_flow_mode(checkpoint["model_config"]) != source_flow_mode(
+        loaded_source.checkpoint["model_config"]
+    ):
+        raise ValueError("Target and source checkpoints must use the same flow mode.")
     if float(checkpoint["condition_fill_value"]) != float(condition_fill_value):
         raise ValueError("Target-flow checkpoint condition fill value differs from the CLI.")
     require_flow_performance(
@@ -405,7 +413,13 @@ def _load_target_flow_checkpoint(
     condition_mask = torch.as_tensor(checkpoint["condition_mask"], dtype=torch.bool)
     if condition_mask.numel() != len(loaded_source.genes):
         raise ValueError("Target-flow checkpoint condition mask has the wrong size.")
-    model = build_source_flow_model(checkpoint["model_config"]).to(device)
+    if source_flow_mode(checkpoint["model_config"]) == MISSING_ONLY_FLOW and not torch.equal(
+        condition_mask, loaded_source.observed_mask
+    ):
+        raise ValueError("Missing-only target and source flows must share the observed-gene mask.")
+    model = build_source_flow_model(
+        checkpoint["model_config"], observed_mask=condition_mask
+    ).to(device)
     model.load_state_dict(checkpoint["model_state_dict"], strict=True)
     freeze_source_flow_model(model)
     return (
@@ -468,7 +482,7 @@ def _train_target_flow(
     )
     model_config = _target_model_config(loaded_source.checkpoint)
     set_seed(args.seed, deterministic=args.deterministic)
-    model = build_source_flow_model(model_config)
+    model = build_source_flow_model(model_config, observed_mask=condition_mask)
     training_generator = torch.Generator(device="cpu").manual_seed(args.seed + 11)
     history = train_mu_conditioned_target_flow(
         model,
@@ -708,6 +722,12 @@ def run_experiment(
             args, "require_observed_only_preprocessing", False
         ),
     )
+    flow_mode = source_flow_mode(loaded.checkpoint["model_config"])
+    if flow_mode == MISSING_ONLY_FLOW and args.condition_mode == "remask":
+        raise ValueError(
+            "Random re-masking requires generating genes originally observed during flow training. "
+            "Use a source checkpoint trained with --flow-mode full-gene."
+        )
     dimension = int(loaded.checkpoint["model_config"]["input_size"])
     mu_center = _load_mean(
         args.mu,
@@ -824,6 +844,7 @@ def run_experiment(
             anchor_state = (
                 (1.0 - float(time)) * initial_state + float(time) * expression
             ).detach()
+            anchor_state = loaded.source_model.project_observed(anchor_state, condition)
             batch_time = torch.full(
                 (args.num_spots,),
                 float(time),
@@ -888,6 +909,7 @@ def run_experiment(
             torch.linalg.vector_norm(mu.detach() - checkpoint_center).item()
         )
     summary = {
+        "flow_mode": flow_mode,
         "source_flow_run_dir": str(Path(args.source_flow_run_dir).resolve()),
         "target_flow_checkpoint": (
             str(target_checkpoint_path) if target_checkpoint_path is not None else None

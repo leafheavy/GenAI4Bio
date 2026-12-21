@@ -3,7 +3,8 @@
 New source-flow runs use a row-separable backbone whose self-attention is over
 genes within each spot.  The original batch-attention stDiff backbone remains
 available for loading explicitly tagged or legacy checkpoints.  Both variants
-use the same straight conditional flow-matching path.
+support straight conditional flow matching with fixed observed genes or with
+all genes evolving.
 """
 
 from __future__ import annotations
@@ -21,6 +22,8 @@ import torch.nn.functional as F
 
 GENE_ATTENTION_ARCHITECTURE = "gene_attention_row_separable_v1"
 LEGACY_BATCH_ATTENTION_ARCHITECTURE = "batch_attention_legacy_v1"
+MISSING_ONLY_FLOW = "missing-only"
+FULL_GENE_FLOW = "full-gene"
 TARGET_HELD_OUT_SPOTS = "random_60_20_20"
 TARGET_ALL_SPOTS = "all_spots"
 _ARCHITECTURE_ALIASES = {
@@ -51,6 +54,15 @@ def source_flow_architecture(model_config: Mapping[str, Any]) -> str:
         return _ARCHITECTURE_ALIASES[key]
     except KeyError as error:
         raise ValueError(f"Unsupported source-flow architecture: {raw!r}.") from error
+
+
+def source_flow_mode(model_config: Mapping[str, Any]) -> str:
+    """Untagged model configurations predate missing-only training."""
+
+    mode = model_config.get("flow_mode", FULL_GENE_FLOW)
+    if mode not in (MISSING_ONLY_FLOW, FULL_GENE_FLOW):
+        raise ValueError(f"Unsupported flow mode: {mode!r}.")
+    return mode
 
 
 def _architecture_from_state_dict(
@@ -89,6 +101,10 @@ def source_flow_model_config_from_checkpoint(
             f"declared={declared!r}, inferred={inferred!r}."
         )
     config["architecture"] = declared
+    config["flow_mode"] = source_flow_mode(config)
+    contract = checkpoint.get("flow_matching_contract")
+    if isinstance(contract, Mapping) and source_flow_mode(contract) != config["flow_mode"]:
+        raise ValueError("Checkpoint flow mode disagrees with its flow-matching contract.")
     return config
 
 
@@ -102,6 +118,7 @@ class SourceFlowModel(nn.Module):
         time_embedding_scale: float = 1000.0,
         architecture: str = "custom",
         row_separable: bool = False,
+        observed_mask: Optional[torch.Tensor] = None,
     ) -> None:
         super().__init__()
         if time_embedding_scale <= 0:
@@ -110,6 +127,22 @@ class SourceFlowModel(nn.Module):
         self.time_embedding_scale = float(time_embedding_scale)
         self.architecture = str(architecture)
         self.row_separable = bool(row_separable)
+        self.flow_mode = MISSING_ONLY_FLOW if observed_mask is not None else FULL_GENE_FLOW
+        # The fold mask is saved in checkpoint metadata, outside the backbone weights.
+        self.register_buffer("observed_mask", observed_mask, persistent=False)
+        self.num_missing_genes = (
+            int((~observed_mask).sum().item()) if observed_mask is not None else None
+        )
+
+    def project_observed(
+        self, state: torch.Tensor, condition: torch.Tensor
+    ) -> torch.Tensor:
+        """Copy the fixed expression condition into the observed coordinates."""
+
+        if self.observed_mask is None:
+            return state
+        observed = condition[..., :state.shape[-1]].to(state)
+        return torch.where(self.observed_mask, observed, state)
 
     def forward(
         self,
@@ -126,14 +159,21 @@ class SourceFlowModel(nn.Module):
             t = t[:, 0]
         if tuple(t.shape) != (x.shape[0],):
             raise ValueError(f"t must be scalar or shape [B], got {tuple(t.shape)}.")
-        return self.backbone(
-            x,
+        velocity = self.backbone(
+            self.project_observed(x, condition),
             t=t * self.time_embedding_scale,
             y=condition,
         )
+        if self.observed_mask is not None:
+            velocity = velocity.masked_fill(self.observed_mask, 0.0)
+        return velocity
 
 
-def build_source_flow_model(model_config: Mapping[str, Any]) -> SourceFlowModel:
+def build_source_flow_model(
+    model_config: Mapping[str, Any],
+    *,
+    observed_mask: Optional[torch.Tensor | np.ndarray | Sequence[bool]] = None,
+) -> SourceFlowModel:
     """Build the explicitly selected source-flow architecture."""
 
     architecture = source_flow_architecture(model_config)
@@ -147,6 +187,19 @@ def build_source_flow_model(model_config: Mapping[str, Any]) -> SourceFlowModel:
             model_config.get("condition_size", model_config["input_size"])
         ),
     }
+    mask = None
+    if source_flow_mode(model_config) == MISSING_ONLY_FLOW:
+        if observed_mask is None:
+            raise ValueError("Missing-only flow requires the observed-gene fold mask.")
+        mask = torch.as_tensor(observed_mask)
+        if (
+            mask.shape != (common["input_size"],)
+            or not bool(((mask == 0) | (mask == 1)).all())
+        ):
+            raise ValueError("The observed-gene mask must contain one binary value per gene.")
+        mask = mask.bool().clone()
+        if bool(mask.all()):
+            raise ValueError("Missing-only flow requires at least one missing gene.")
     if architecture == GENE_ATTENTION_ARCHITECTURE:
         try:
             from .source_flow_gene_attention import (
@@ -177,6 +230,7 @@ def build_source_flow_model(model_config: Mapping[str, Any]) -> SourceFlowModel:
         time_embedding_scale=float(model_config.get("time_embedding_scale", 1000.0)),
         architecture=architecture,
         row_separable=row_separable,
+        observed_mask=mask,
     )
 
 
@@ -188,7 +242,7 @@ def conditional_flow_matching_loss(
     source_noise: Optional[torch.Tensor] = None,
     times: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Straight-path CFM from supplied states (default ``N(0,I)``) to targets."""
+    """Straight-path CFM with either a missing-gene or full-gene velocity loss."""
 
     if target.ndim != 2 or condition.ndim != 2:
         raise ValueError("target and condition must both be two-dimensional.")
@@ -205,11 +259,24 @@ def conditional_flow_matching_loss(
     if tuple(times.shape) != (target.shape[0],):
         raise ValueError("times must have shape [B] or [B,1].")
 
+    # DDP wraps the field, while torch.compile forwards its attributes.
+    field = (
+        model.module if isinstance(model, nn.parallel.DistributedDataParallel) else model
+    )
+    observed_mask = getattr(field, "observed_mask", None)
+    if observed_mask is not None:
+        source_noise = field.project_observed(source_noise, condition)
     interpolation = times.reshape(-1, 1)
     state = (1.0 - interpolation) * source_noise + interpolation * target
     target_velocity = target - source_noise
+    if observed_mask is not None:
+        state = field.project_observed(state, condition)
+        target_velocity = target_velocity.masked_fill(observed_mask, 0.0)
     predicted_velocity = model(state, times, condition)
     loss = F.mse_loss(predicted_velocity, target_velocity)
+    if observed_mask is not None:
+        # Both velocities are zero on observed genes. Average over missing genes.
+        loss = loss * (target.shape[1] / field.num_missing_genes)
     return loss, {
         "source_noise": source_noise,
         "times": times,
@@ -254,6 +321,7 @@ class SourceFlowODESampler(nn.Module):
         self.atol = float(atol)
         self.architecture = getattr(vector_field, "architecture", "unknown")
         self.row_separable = bool(getattr(vector_field, "row_separable", False))
+        self.flow_mode = getattr(vector_field, "flow_mode", FULL_GENE_FLOW)
 
         # This sampler represents a frozen source field and is always
         # used in inference mode. eval() does not disable autograd.
@@ -276,6 +344,8 @@ class SourceFlowODESampler(nn.Module):
         if end_time < start_time:
             raise ValueError("end_time must be greater than or equal to start_time.")
         if end_time == start_time:
+            if self.flow_mode == MISSING_ONLY_FLOW:
+                return self.vector_field.project_observed(initial_state, condition)
             return initial_state
         return self.integrate_trajectory(initial_state, condition, (start_time, end_time))[-1]
 
@@ -293,6 +363,8 @@ class SourceFlowODESampler(nn.Module):
             or any(not left < right for left, right in zip(times, times[1:]))
         ):
             raise ValueError("Trajectory times must be strictly increasing in [0, 1].")
+        if self.flow_mode == MISSING_ONLY_FLOW:
+            initial_state = self.vector_field.project_observed(initial_state, condition)
         odeint = _require_torchdiffeq()
         integration_times = torch.as_tensor(
             times,
@@ -312,7 +384,7 @@ class SourceFlowODESampler(nn.Module):
             "implicit_adams",
         }:
             options = {"step_size": float(times[-1] - times[0]) / self.num_steps}
-        return odeint(
+        path = odeint(
             dynamics,
             initial_state,
             integration_times,
@@ -321,6 +393,9 @@ class SourceFlowODESampler(nn.Module):
             atol=self.atol,
             options=options,
         )
+        if self.flow_mode == MISSING_ONLY_FLOW:
+            path = self.vector_field.project_observed(path, condition)
+        return path
 
     def integrate_to(
         self,
@@ -593,6 +668,11 @@ def evaluate_flow_imputation(
         or int(target_indices.max()) >= expression_cpu.shape[1]
     ):
         raise ValueError("target_gene_indices contains an out-of-range index.")
+    observed_mask = getattr(model, "observed_mask", None)
+    if observed_mask is not None:
+        observed_mask = observed_mask.cpu()
+        if bool(observed_mask[target_indices].any()):
+            raise ValueError("Imputation targets must be missing genes in the flow mask.")
     if (
         len(genes) != expression_cpu.shape[1]
         or len(spot_names) != expression_cpu.shape[0]
@@ -639,6 +719,8 @@ def evaluate_flow_imputation(
                 )
             prediction_sum[start:stop] += batch_prediction
     prediction = prediction_sum / num_noise_samples
+    if observed_mask is not None:
+        prediction[:, observed_mask] = condition_cpu[:, :prediction.shape[1]][:, observed_mask]
 
     truth = ((expression_cpu.index_select(1, target_indices) + 1.0) / 2.0).clamp(0, 1)
     imputed = ((prediction.index_select(1, target_indices) + 1.0) / 2.0).clamp(0, 1)
@@ -687,6 +769,7 @@ def evaluate_flow_imputation(
         return float(value) if value is not None and np.isfinite(value) else None
 
     metrics: dict[str, Any] = {
+        "flow_mode": sampler.flow_mode,
         "passed": passed,
         "quality_gate_applied": apply_quality_gate,
         "validation_cfm_loss": finite_or_none(validation_cfm_loss),
@@ -825,7 +908,9 @@ def load_source_flow_checkpoint(
         )
         checkpoint[performance_key] = dict(performance)
 
-    model = build_source_flow_model(model_config).to(device)
+    model = build_source_flow_model(
+        model_config, observed_mask=checkpoint.get("mask")
+    ).to(device)
 
     model.load_state_dict(
         checkpoint["model_state_dict"],
@@ -976,6 +1061,12 @@ def load_source_flow_run(
         raise ValueError("Checkpoint source augmentation differs from experiment.json.")
     if checkpoint["genes"] != list(genes):
         raise ValueError("Checkpoint gene order differs from target expression.")
+    if source_model.flow_mode != source_flow_mode(experiment.get("model", {})):
+        raise ValueError("Checkpoint flow mode differs from experiment.json.")
+    if source_model.observed_mask is not None and not torch.equal(
+        source_model.observed_mask.cpu(), observed_mask
+    ):
+        raise ValueError("Checkpoint observed-gene mask differs from gene_folds.json.")
     return LoadedSourceFlowRun(
         target_expression=target_expression,
         observed_mask=observed_mask,
@@ -992,9 +1083,11 @@ def load_source_flow_run(
 __all__ = [
     "FlowPerformanceError",
     "FlowPerformanceResult",
+    "FULL_GENE_FLOW",
     "GENE_ATTENTION_ARCHITECTURE",
     "LEGACY_BATCH_ATTENTION_ARCHITECTURE",
     "LoadedSourceFlowRun",
+    "MISSING_ONLY_FLOW",
     "SourceFlowModel",
     "SourceFlowODESampler",
     "TARGET_ALL_SPOTS",
@@ -1008,6 +1101,7 @@ __all__ = [
     "load_source_flow_run",
     "require_flow_performance",
     "source_flow_architecture",
+    "source_flow_mode",
     "source_flow_model_config_from_checkpoint",
     "target_spot_partitions",
 ]

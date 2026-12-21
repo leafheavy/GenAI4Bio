@@ -23,7 +23,9 @@ from tqdm import tqdm
 
 try:
     from .source_flow import (
+        FULL_GENE_FLOW,
         GENE_ATTENTION_ARCHITECTURE,
+        MISSING_ONLY_FLOW,
         TARGET_ALL_SPOTS,
         TARGET_HELD_OUT_SPOTS,
         build_source_flow_model,
@@ -31,12 +33,15 @@ try:
         evaluate_flow_imputation,
         evaluate_flow_matching_loss,
         freeze_source_flow_model,
+        source_flow_mode,
         source_flow_model_config_from_checkpoint,
         target_spot_partitions,
     )
 except ImportError:
     from source_flow import (
+        FULL_GENE_FLOW,
         GENE_ATTENTION_ARCHITECTURE,
+        MISSING_ONLY_FLOW,
         TARGET_ALL_SPOTS,
         TARGET_HELD_OUT_SPOTS,
         build_source_flow_model,
@@ -44,6 +49,7 @@ except ImportError:
         evaluate_flow_imputation,
         evaluate_flow_matching_loss,
         freeze_source_flow_model,
+        source_flow_mode,
         source_flow_model_config_from_checkpoint,
         target_spot_partitions,
     )
@@ -188,6 +194,10 @@ class _FoldCheckpoints:
             raise ValueError(f"Checkpoint source augmentation differs: {self.latest}")
         if state.get("training_domain", "source") != self.metadata["training_domain"]:
             raise ValueError(f"Checkpoint training domain differs: {self.latest}")
+        if state.get("flow_mode", FULL_GENE_FLOW) != source_flow_mode(
+            self.metadata["model_config"]
+        ):
+            raise ValueError(f"Checkpoint flow mode differs: {self.latest}")
         for field in _RESUME_SPLIT_FIELDS:
             value = self.metadata[field]
             if not np.array_equal(state["split"][field], value):
@@ -264,8 +274,11 @@ class SourceFlowTrainSettings:
     early_stopping_min_delta: float = 0.0
     augment_source: bool = False
     training_domain: str = "source"
+    flow_mode: str = MISSING_ONLY_FLOW
 
     def validate(self) -> None:
+        if self.flow_mode not in (MISSING_ONLY_FLOW, FULL_GENE_FLOW):
+            raise ValueError(f"Unsupported flow mode: {self.flow_mode!r}.")
         if self.training_domain not in ("source", "target"):
             raise ValueError("training_domain must be 'source' or 'target'.")
         if self.training_domain == "target" and self.augment_source:
@@ -553,6 +566,7 @@ def train_one_source_flow_fold(
                         "fold": checkpoints.metadata["fold"],
                         "augment_source": checkpoints.metadata["augment_source"],
                         "training_domain": checkpoints.metadata["training_domain"],
+                        "flow_mode": source_flow_mode(checkpoints.metadata["model_config"]),
                         "split": {
                             field: checkpoints.metadata[field]
                             for field in _RESUME_SPLIT_FIELDS
@@ -762,6 +776,7 @@ def reevaluate_source_flow_run(
     fold_records = load_json(folds_path)
     if experiment.get("method") != "source_flow":
         raise ValueError(f"Run is not a source_flow experiment: {root}")
+    flow_mode = source_flow_mode(experiment.get("model", {}))
     training_domain = experiment.get("training_domain", "source")
     if training_domain not in ("source", "target"):
         raise ValueError(f"Unknown training domain in {experiment_path}.")
@@ -832,6 +847,8 @@ def reevaluate_source_flow_run(
             raise ValueError(f"Checkpoint is not source_flow: {checkpoint_path}")
         if checkpoint.get("training_domain", "source") != training_domain:
             raise ValueError(f"Checkpoint training domain mismatch: {checkpoint_path}")
+        if source_flow_mode(checkpoint.get("model_config", {})) != flow_mode:
+            raise ValueError(f"Checkpoint flow mode mismatch: {checkpoint_path}")
         if checkpoint.get("training_status") == "training_in_progress":
             raise ValueError(f"Fold {fold_number} is unfinished. Continue with --resume.")
         if int(checkpoint.get("fold", -1)) != fold_number:
@@ -889,6 +906,10 @@ def reevaluate_source_flow_run(
             test_genes=tuple(genes[index] for index in test_indices),
         )
         fold_data = build_fold_data(prepared, current_fold, method="stdiff")
+        if flow_mode == MISSING_ONLY_FLOW and not np.array_equal(
+            checkpoint.get("mask"), fold_data.mask
+        ):
+            raise ValueError(f"Checkpoint observed-gene mask mismatch: {checkpoint_path}")
         if target_training:
             domain_expression = fold_data.spatial_expression
             domain_condition = fold_data.spatial_condition
@@ -942,7 +963,9 @@ def reevaluate_source_flow_run(
             num_workers=num_workers,
         )
         resolved_model_config = source_flow_model_config_from_checkpoint(checkpoint)
-        model = build_source_flow_model(resolved_model_config).to(resolved_device)
+        model = build_source_flow_model(
+            resolved_model_config, observed_mask=fold_data.mask
+        ).to(resolved_device)
         model.load_state_dict(checkpoint["model_state_dict"], strict=True)
         checkpoint["model_config"] = resolved_model_config
         freeze_source_flow_model(model)
@@ -1091,6 +1114,8 @@ def reevaluate_source_flow_run(
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
         if checkpoint.get("training_domain", "source") != training_domain:
             raise ValueError(f"Checkpoint training domain mismatch: {checkpoint_path}")
+        if source_flow_mode(checkpoint.get("model_config", {})) != flow_mode:
+            raise ValueError(f"Checkpoint flow mode mismatch: {checkpoint_path}")
         validation_performance = checkpoint.get(validation_key)
         report_performance = checkpoint.get(report_key)
         if _is_validation_performance(validation_performance, validation_domain):
@@ -1318,6 +1343,7 @@ def train_source_flow_experiment(
 
     model_config = {
         "architecture": GENE_ATTENTION_ARCHITECTURE,
+        "flow_mode": configuration.flow_mode,
         "input_size": len(prepared.genes),
         "condition_size": len(prepared.genes),
         "hidden_size": configuration.hidden_size,
@@ -1344,6 +1370,7 @@ def train_source_flow_experiment(
         "environment": environment_snapshot() if primary else None,
         "numerical_training_contract": numerical_contract,
         "algorithm_notes": {
+            "flow_mode": configuration.flow_mode,
             "source_distribution": "standard_normal",
             "probability_path": "linear",
             "path_schedule": "alpha_t=t,sigma_t=1-t",
@@ -1404,11 +1431,13 @@ def train_source_flow_experiment(
             and {
                 "augment_source": saved_augmentation,
                 "training_domain": "source",
+                "flow_mode": FULL_GENE_FLOW,
                 **saved_settings,
             }
             == training_settings
             and existing_experiment.get("max_train_samples") == max_train_samples
-            and existing_experiment.get("model") == model_config
+            and isinstance(existing_experiment.get("model"), Mapping)
+            and {"flow_mode": FULL_GENE_FLOW, **existing_experiment["model"]} == model_config
             and existing_experiment.get("numerical_training_contract")
             == numerical_contract
             and existing_data_info.get("sc_sha256") == data_info["sc_sha256"]
@@ -1416,6 +1445,16 @@ def train_source_flow_experiment(
             and existing_data_info.get("genes") == data_info["genes"]
         )
         if not compatible:
+            if (
+                isinstance(existing_experiment, Mapping)
+                and isinstance(existing_experiment.get("model"), Mapping)
+                and source_flow_mode(existing_experiment["model"]) != configuration.flow_mode
+            ):
+                raise ValueError(
+                    "The existing run uses "
+                    f"--flow-mode {source_flow_mode(existing_experiment['model'])}. "
+                    "Use that mode to continue it, or use a fresh --output-dir."
+                )
             raise ValueError(
                 "Cannot reuse this output directory with artifacts created "
                 "under different data, model, training, or numerical settings. "
@@ -1449,6 +1488,7 @@ def train_source_flow_experiment(
                     or previous.get("fold") != current_fold.fold
                     or previous.get("augment_source", True) != configuration.augment_source
                     or previous.get("training_domain", "source") != training_domain
+                    or source_flow_mode(previous.get("model_config", {})) != configuration.flow_mode
                 ):
                     raise ValueError(f"Source-flow checkpoint mismatch: {checkpoint_path}")
                 status = previous.get("training_status", "complete")
@@ -1524,7 +1564,7 @@ def train_source_flow_experiment(
             seed=configuration.model_seed,
             num_workers=configuration.num_workers,
         )
-        model = build_source_flow_model(model_config)
+        model = build_source_flow_model(model_config, observed_mask=fold_data.mask)
         if distributed:
             # Keep model initialization shared and sample independent CFM noise
             # and times on each rank. Fold and sampler seeds stay shared.
@@ -1538,6 +1578,7 @@ def train_source_flow_experiment(
             "flow_matching_contract": {
                 "version": 1,
                 "architecture": GENE_ATTENTION_ARCHITECTURE,
+                "flow_mode": configuration.flow_mode,
                 "row_separable": True,
                 "attention_axis": "genes_within_spot",
                 "base_distribution": "standard_normal",
@@ -1784,6 +1825,8 @@ def train_source_flow_experiment(
         )
         if saved_checkpoint.get("training_domain", "source") != training_domain:
             raise ValueError(f"Checkpoint training domain mismatch: {saved_checkpoint_path}")
+        if source_flow_mode(saved_checkpoint.get("model_config", {})) != configuration.flow_mode:
+            raise ValueError(f"Checkpoint flow mode mismatch: {saved_checkpoint_path}")
         if saved_checkpoint.get("training_status", "complete") != "complete":
             continue
         validation_record = saved_checkpoint.get(validation_key)
@@ -1828,6 +1871,15 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("source", "target"),
         default="source",
         help="Train on scRNA or on the supervised ST training split (default: source).",
+    )
+    parser.add_argument(
+        "--flow-mode",
+        choices=(MISSING_ONLY_FLOW, FULL_GENE_FLOW),
+        default=MISSING_ONLY_FLOW,
+        help=(
+            "Generate missing genes with observed genes fixed (default: missing-only), "
+            "or generate all genes."
+        ),
     )
     parser.add_argument(
         "--device", default=None, help="Use --device cuda or omit it with torchrun."
@@ -1984,6 +2036,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         noise_std=args.noise_std,
         augment_source=args.augment_source,
         training_domain=args.training_domain,
+        flow_mode=args.flow_mode,
         n_splits=args.n_splits,
         split_seed=args.split_seed,
         model_seed=args.model_seed,

@@ -27,8 +27,8 @@ try:
     from .metric import completion_improvement, score_completion, summarize_gene_metrics, unit_expression
     from .random_re_masking import build_masked_condition
     from .source_flow import (
-        TARGET_ALL_SPOTS, TARGET_HELD_OUT_SPOTS, SourceFlowODESampler,
-        load_source_flow_checkpoint, load_source_flow_run,
+        FULL_GENE_FLOW, TARGET_ALL_SPOTS, TARGET_HELD_OUT_SPOTS, SourceFlowODESampler,
+        load_source_flow_checkpoint, load_source_flow_run, source_flow_mode,
         target_spot_partitions as _target_partitions,
     )
     from .utils import ensure_output_dir, load_json, nearest_spatial_rows, resolve_device, save_json, sha256_file
@@ -41,8 +41,8 @@ except ImportError:
     from metric import completion_improvement, score_completion, summarize_gene_metrics, unit_expression
     from random_re_masking import build_masked_condition
     from source_flow import (
-        TARGET_ALL_SPOTS, TARGET_HELD_OUT_SPOTS, SourceFlowODESampler,
-        load_source_flow_checkpoint, load_source_flow_run,
+        FULL_GENE_FLOW, TARGET_ALL_SPOTS, TARGET_HELD_OUT_SPOTS, SourceFlowODESampler,
+        load_source_flow_checkpoint, load_source_flow_run, source_flow_mode,
         target_spot_partitions as _target_partitions,
     )
     from utils import ensure_output_dir, load_json, nearest_spatial_rows, resolve_device, save_json, sha256_file
@@ -266,8 +266,7 @@ def _path_samples(
         if not include_endpoint:
             path = path[:len(times)]
         if calibration is not None and calibrate_output:
-            # The sampler evolves the full state, but the compared path lives
-            # on the conditional fibre with the observed coordinates fixed.
+            # Embed the missing-gene path and tangent in the source condition fibre.
             source_state = path.clone()
             source_state[..., observed] = source_observed.expand(len(noise), -1)[rows]
             source_velocity = torch.zeros_like(path)
@@ -384,8 +383,16 @@ def _load_pairs(args: argparse.Namespace, device: torch.device):
         )
         if target.get("target_spot_protocol", TARGET_HELD_OUT_SPOTS) != protocol:
             raise ValueError(f"Target checkpoint spot protocol differs from experiment.json: {target_dir}")
+        if source_flow_mode(target["model_config"]) != source_flow_mode(
+            experiments[target_dir].get("model", {})
+        ):
+            raise ValueError(f"Target checkpoint flow mode differs from experiment.json: {target_dir}")
         target_contract = target.get("flow_matching_contract")
-        compatible_cfm = legacy_cfm if source_contract is None else source_contract == target_contract
+        compatible_cfm = legacy_cfm if source_contract is None else (
+            target_contract is not None
+            and {"flow_mode": FULL_GENE_FLOW, **source_contract}
+            == {"flow_mode": FULL_GENE_FLOW, **target_contract}
+        )
         if (
             target.get("fold") != args.fold
             or tuple(target.get("genes", ())) != source.genes
@@ -396,7 +403,7 @@ def _load_pairs(args: argparse.Namespace, device: torch.device):
             or target["model_config"] != source.checkpoint["model_config"]
             or not (target_contract and compatible_cfm)
         ):
-            raise ValueError("Flow checkpoints must share the fold, gene mask, preprocessing, architecture and CFM contract.")
+            raise ValueError("Flow checkpoints must share the fold, gene mask, preprocessing, architecture, flow mode and CFM contract.")
         seed = target.get("training_settings", {}).get("model_seed")
         if not isinstance(seed, int) or seed in target_seeds:
             raise ValueError(f"Target runs must have distinct training model seeds: {target_dir}.")
@@ -1242,6 +1249,8 @@ def _load_completion_source_scores(
         name for name in ("preprocessing", "evaluated_spot_indices", "missing_genes")
         if saved.get(name) != context[name]
     )
+    if saved.get("flow_mode", FULL_GENE_FLOW) != context.get("flow_mode", FULL_GENE_FLOW):
+        changed.append("flow_mode")
     if saved.get("spatial_mean") != context.get("spatial_mean"):
         changed.append("spatial_mean")
     inputs = context["source_identity_inputs"]
@@ -1337,6 +1346,7 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
             checkpoint = Path(args.source_run_dir).expanduser().resolve() / "checkpoints" / f"fold_{args.fold:02d}.pt"
             identity_context = {
                 "preprocessing": source.checkpoint["preprocessing"],
+                "flow_mode": source_flow_mode(source.checkpoint.get("model_config", {})),
                 "evaluated_spot_indices": spots.tolist(),
                 "missing_genes": genes,
                 "source_identity_inputs": {
@@ -1459,6 +1469,8 @@ def _merge_completion_ablation(output: Path) -> None:
         "calibration_method", "calibration_artifact_method", "selected_delta",
         "source_identity_reused_from", "source_mmd_reused_from",
     ) if input_report.get(name) != output_report.get(name))
+    if input_report.get("flow_mode", FULL_GENE_FLOW) != output_report.get("flow_mode", FULL_GENE_FLOW):
+        changed.append("flow_mode")
     changed.extend(name for name in ("checkpoint_sha256", "sc_sha256", "spatial_sha256") if (
         input_report["source_identity_inputs"][name] != output_report["source_identity_inputs"][name]
     ))
@@ -1618,6 +1630,7 @@ def run_comparison(
         "comparison_measure": "empirical_wasserstein_midpoint",
         "calibrated_comparison_measure": "fixed_baseline_midpoint" if calibration is not None else None,
         "preprocessing": source.checkpoint["preprocessing"],
+        "flow_mode": source_flow_mode(source.checkpoint.get("model_config", {})),
         "target_spot_protocol": target_spot_protocol,
         "source_augmentation": source.checkpoint.get("augment_source", True),
         "source_validation": source.checkpoint.get("source_performance"),

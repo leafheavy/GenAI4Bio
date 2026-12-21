@@ -20,8 +20,11 @@ try:
     )
     from .metric import calibration_rank_correlations, fixed_rbf_mmd_squared, summarize_cross_dataset_correlations
     from .source_flow import (
+        FULL_GENE_FLOW,
         GENE_ATTENTION_ARCHITECTURE,
         LEGACY_BATCH_ATTENTION_ARCHITECTURE,
+        MISSING_ONLY_FLOW,
+        SourceFlowODESampler,
         build_source_flow_model,
         conditional_flow_matching_loss,
         load_source_flow_checkpoint,
@@ -39,8 +42,11 @@ except ImportError:
     )
     from metric import calibration_rank_correlations, fixed_rbf_mmd_squared, summarize_cross_dataset_correlations
     from source_flow import (
+        FULL_GENE_FLOW,
         GENE_ATTENTION_ARCHITECTURE,
         LEGACY_BATCH_ATTENTION_ARCHITECTURE,
+        MISSING_ONLY_FLOW,
+        SourceFlowODESampler,
         build_source_flow_model,
         conditional_flow_matching_loss,
         load_source_flow_checkpoint,
@@ -252,6 +258,8 @@ class SourceFlowCheckpointArchitectureTests(unittest.TestCase):
 
         self.assertTrue(sampler.row_separable)
         self.assertTrue(restored.row_separable)
+        self.assertEqual(restored.flow_mode, FULL_GENE_FLOW)
+        self.assertIsNone(restored.observed_mask)
         self.assertEqual(
             loaded["model_config"]["architecture"],
             GENE_ATTENTION_ARCHITECTURE,
@@ -299,6 +307,124 @@ class SourceFlowCheckpointArchitectureTests(unittest.TestCase):
                     device=torch.device("cpu"),
                     require_row_separable=True,
                 )
+
+
+class MissingOnlyFlowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.mask = torch.tensor([True, False, True, True, False])
+        self.config = {**small_gene_attention_config(), "flow_mode": MISSING_ONLY_FLOW}
+        self.model = build_source_flow_model(self.config, observed_mask=self.mask)
+        randomize_parameters(self.model)
+        self.target = torch.tensor([
+            [-1.0, 0.3, 0.8, 0.6, -0.7],
+            [0.2, -0.6, -0.3, 0.1, 0.9],
+        ])
+        self.condition = torch.where(self.mask, self.target, -1.0)
+        self.noise = torch.randn(self.target.shape, generator=torch.Generator().manual_seed(31))
+
+    def test_default_mode_and_full_gene_option(self) -> None:
+        try:
+            from .source_flow_training import SourceFlowTrainSettings, _build_parser
+        except ImportError:
+            from source_flow_training import SourceFlowTrainSettings, _build_parser
+
+        self.assertEqual(SourceFlowTrainSettings().flow_mode, MISSING_ONLY_FLOW)
+        parser = _build_parser()
+        args = ["--output-dir", "unused"]
+        self.assertEqual(parser.parse_args(args).flow_mode, MISSING_ONLY_FLOW)
+        self.assertEqual(
+            parser.parse_args(args + ["--flow-mode", FULL_GENE_FLOW]).flow_mode,
+            FULL_GENE_FLOW,
+        )
+        full = build_source_flow_model(
+            {**self.config, "flow_mode": FULL_GENE_FLOW}, observed_mask=self.mask
+        )
+        loss, details = conditional_flow_matching_loss(
+            full, self.target, self.condition, source_noise=self.noise,
+            times=torch.tensor([0.25, 0.75]),
+        )
+        torch.testing.assert_close(details["target_velocity"], self.target - self.noise)
+        torch.testing.assert_close(loss, (details["predicted_velocity"] - details["target_velocity"]).square().mean())
+        self.assertIsNone(full.observed_mask)
+
+    def test_loss_and_path_are_restricted_to_missing_genes(self) -> None:
+        times = torch.tensor([0.25, 0.75])
+        loss, details = conditional_flow_matching_loss(
+            self.model, self.target, self.condition, source_noise=self.noise, times=times,
+        )
+        missing = ~self.mask
+        for key in ("source_noise", "state"):
+            self.assertTrue(torch.equal(details[key][:, self.mask], self.condition[:, self.mask]))
+        torch.testing.assert_close(
+            details["state"][:, missing],
+            ((1 - times[:, None]) * self.noise + times[:, None] * self.target)[:, missing],
+        )
+        torch.testing.assert_close(details["target_velocity"][:, missing], (self.target - self.noise)[:, missing])
+        for key in ("target_velocity", "predicted_velocity"):
+            self.assertEqual(torch.count_nonzero(details[key][:, self.mask]).item(), 0)
+        expected = (details["predicted_velocity"] - details["target_velocity"])[:, missing].square().mean()
+        torch.testing.assert_close(loss, expected)
+        loss.backward()
+        self.assertTrue(any(
+            parameter.grad is not None and parameter.grad.abs().sum() > 0
+            for parameter in self.model.parameters()
+        ))
+
+    def test_rk4_and_calibration_keep_observed_genes_fixed(self) -> None:
+        try:
+            import torchdiffeq  # noqa: F401
+        except ImportError:
+            self.skipTest("torchdiffeq is unavailable.")
+        try:
+            from .flow_path_comparison import _path_samples
+            from .calibration_method import SharedTranslation
+        except ImportError:
+            from flow_path_comparison import _path_samples
+            from calibration_method import SharedTranslation
+
+        sampler = SourceFlowODESampler(self.model, num_steps=4)
+        calibrated = self.condition.clone()
+        calibrated[:, self.mask] -= 0.25
+        expected_observed = calibrated[:, self.mask]
+
+        def check_observed(_module, args):
+            self.assertTrue(torch.equal(args[0][:, self.mask], expected_observed))
+
+        hook = self.model.backbone.register_forward_pre_hook(check_observed)
+        try:
+            times = (0.0, 0.5, 1.0)
+            path = sampler.integrate_trajectory(self.noise, calibrated, times)
+            self.assertTrue(torch.equal(path[..., self.mask], expected_observed.expand(len(times), -1, -1)))
+            self.assertTrue(torch.equal(sampler.integrate_to(self.noise, calibrated, 0.0), path[0]))
+            _, _, endpoints = _path_samples(
+                sampler, self.condition, ~self.mask, self.noise, (0.5,), batch_size=2,
+                calibration=SharedTranslation(0.25), include_endpoint=True,
+            )
+        finally:
+            hook.remove()
+        np.testing.assert_allclose(endpoints, (path[-1, :, ~self.mask] + 0.25).detach().numpy(), atol=1e-6)
+
+    def test_checkpoint_restores_flow_mode_and_fold_mask(self) -> None:
+        with self.assertRaisesRegex(ValueError, "fold mask"):
+            build_source_flow_model(self.config)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "missing.pt"
+            torch.save({
+                "method": "source_flow",
+                "model_config": self.config,
+                "model_state_dict": self.model.state_dict(),
+                "mask": self.mask.numpy(),
+                "source_performance": passing_source_performance(),
+            }, path)
+            sampler, restored, checkpoint = load_source_flow_checkpoint(
+                str(path), device=torch.device("cpu"), require_row_separable=True,
+            )
+        self.assertEqual(checkpoint["model_config"]["flow_mode"], MISSING_ONLY_FLOW)
+        self.assertEqual(sampler.flow_mode, MISSING_ONLY_FLOW)
+        self.assertTrue(torch.equal(restored.observed_mask, self.mask))
+        torch.testing.assert_close(
+            restored(self.noise, 0.5, self.condition), self.model(self.noise, 0.5, self.condition),
+        )
 
 
 class GeneLocalPreprocessingTests(unittest.TestCase):

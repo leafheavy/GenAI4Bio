@@ -64,6 +64,7 @@ try:
         _load_cli_tensor,
         _resolve_cli_device,
     )
+    from .source_flow import MISSING_ONLY_FLOW
 except ImportError:  # Support the existing ``python MyCode/script.py`` style.
     from initialization_adaptation import (
         InitializationAdapter,
@@ -71,6 +72,7 @@ except ImportError:  # Support the existing ``python MyCode/script.py`` style.
         _load_cli_tensor,
         _resolve_cli_device,
     )
+    from source_flow import MISSING_ONLY_FLOW
 
 
 MaskInput = Union[torch.Tensor, Sequence[bool], Sequence[int], Sequence[float]]
@@ -328,6 +330,14 @@ class RandomRemaskingObjective:
     ) -> None:
         if not callable(flow_sampler):
             raise TypeError("flow_sampler must be callable.")
+        if any(
+            getattr(model, "flow_mode", None) == MISSING_ONLY_FLOW
+            for model in (flow_sampler, source_model)
+        ):
+            raise ValueError(
+                "Random re-masking predicts genes originally observed during flow training. "
+                "Use a checkpoint trained with --flow-mode full-gene."
+            )
         if not isinstance(initialization_adapter, InitializationAdapter):
             raise TypeError("initialization_adapter must implement InitializationAdapter.")
         if not math.isfinite(remask_ratio) or not 0.0 < remask_ratio < 1.0:
