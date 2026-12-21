@@ -34,7 +34,6 @@ from model import (
     resolve_attention_architecture,
 )
 from utils import (
-    DEFAULT_SPADIT_EVALUATION_DIR,
     ensure_output_dir,
     environment_snapshot,
     load_json,
@@ -47,6 +46,7 @@ from utils import (
 
 STDIFF_DEFAULT_LR = 0.00016046744893538737
 IMDT_DEFAULT_LR = 1e-6
+DEFAULT_SPADIT_TRAINING_DIR = Path("results/spaDiT")
 SPADIT_DEFAULTS = dict(
     batch_size=64, hidden_size=256, depth=16, learning_rate=1e-4,
     epochs=1000, diffusion_steps=100, model_seed=3407,
@@ -289,7 +289,7 @@ def train_experiment(
     if output_dir is None:
         if method_key != "spadit":
             raise ValueError(f"--output-dir is required for {method_key}.")
-        output_dir = DEFAULT_SPADIT_EVALUATION_DIR / f"{dataset_name}_seed{settings.split_seed}"
+        output_dir = DEFAULT_SPADIT_TRAINING_DIR / f"{dataset_name}_seed{settings.split_seed}"
     resolved_device = resolve_device(device)
     run_dir = ensure_output_dir(output_dir, allow_existing=allow_existing)
     existing_experiment_path = run_dir / "experiment.json"
@@ -467,7 +467,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sc-path", default=None)
     parser.add_argument("--spatial-path", default=None)
     parser.add_argument(
-        "--output-dir", help=f"Required except for SpaDiT, which defaults to {DEFAULT_SPADIT_EVALUATION_DIR}/<dataset>_seed<seed>.",
+        "--output-dir",
+        help=f"Required except for SpaDiT, which defaults to {DEFAULT_SPADIT_TRAINING_DIR}/<dataset>_seed<seed>.",
     )
     parser.add_argument("--device", default=None)
     parser.add_argument(

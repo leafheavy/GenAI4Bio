@@ -1,5 +1,6 @@
 """Checks for gene-level SpaDiT training and frozen, paired SC calibration."""
 
+import contextlib
 from pathlib import Path
 import tempfile
 import unittest
@@ -76,10 +77,11 @@ class SpaDiTTests(unittest.TestCase):
             self.assertAlmostEqual(row["mse"], float(np.mean(((expected - actual) / 2) ** 2)), places=6)
 
     def test_training_preparation_and_paired_report_match_plain_inference(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
             root = Path(directory)
-            for module in ("training", "prepare_observed_calibration", "inference"):
-                self.enterContext(patch(f"{module}.DEFAULT_SPADIT_EVALUATION_DIR", root))
+            evaluation = root / "results" / "spaDiT_evaluation_full_test"
+            for module in ("prepare_observed_calibration", "inference"):
+                self.enterContext(patch(f"{module}.DEFAULT_SPADIT_EVALUATION_DIR", evaluation))
             self.sc.write_h5ad(root / "sc.h5ad")
             self.st.write_h5ad(root / "st.h5ad")
             run = train_experiment(
@@ -88,15 +90,17 @@ class SpaDiTTests(unittest.TestCase):
                 train_params=dict(n_splits=2, epochs=2, batch_size=3, hidden_size=8, depth=1,
                                   num_heads=2, diffusion_steps=3, make_plots=False, show_progress=False),
             )
-            self.assertEqual(run, root / "dataset5_seed0")
-            calibration = root / "calibration" / "dataset5_seed0_fold1"
+            self.assertEqual(run.relative_to(root).as_posix(), "results/spaDiT/dataset5_seed0")
+            self.assertTrue((run / "checkpoints" / "fold_01.pt").is_file())
+            self.assertFalse(evaluation.exists())
+            calibration = evaluation / "calibration" / "dataset5_seed0_fold1"
             prepare(["--source-run-dir", str(run), "--device", "cpu"])
             self.assertTrue((calibration / "calibration.json").is_file())
             options = dict(checkpoint_dir=run / "checkpoints", device="cpu", show_progress=False)
             plain = inference.run_inference(**options)
-            self.assertTrue((run / "inference" / "prediction.csv").is_file())
+            self.assertTrue((evaluation / run.name / "inference" / "prediction.csv").is_file())
             scores = inference.run_inference(**options, calibration_dirs=[calibration])
-            directory = root / "completion_metrics" / "dataset5_seed0_fold1"
+            directory = evaluation / "completion_metrics" / "dataset5_seed0_fold1"
             report = load_json(directory / "completion_summary.json")
             self.assertTrue((directory / "gene_metrics.csv").is_file())
             self.assertEqual(report["calibration_scope"], "sc_input_only")
