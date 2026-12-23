@@ -370,11 +370,52 @@ class MissingOnlyFlowTests(unittest.TestCase):
             for parameter in self.model.parameters()
         ))
 
-    def test_rk4_and_calibration_keep_observed_genes_fixed(self) -> None:
+    def test_endpoint_only_refills_every_internal_step(self) -> None:
+        calibrated = torch.where(self.mask, self.condition - 0.25, -1.0)
+        expected = calibrated[:, self.mask]
+        # Force a nonzero observed proposal, even though its loss is masked.
+        with torch.no_grad():
+            self.model.backbone.out_layer.linear.bias.add_(2.0)
+        for method, stages in (("rk4", 4), ("midpoint", 2), ("euler", 1)):
+            with self.subTest(method=method):
+                sampler = SourceFlowODESampler(self.model, method=method, num_steps=3)
+                with patch.object(self.model, "project_observed", wraps=self.model.project_observed) as project:
+                    endpoint = sampler(self.noise, calibrated)
+                calls = project.call_args_list
+                self.assertEqual(len(calls), 1 + 3 * (stages + 1))
+                for i in range(3):
+                    first = 1 + i * (stages + 1)
+                    self.assertTrue(torch.equal(calls[first].args[0][:, self.mask], expected))
+                    proposal = calls[first + stages].args[0]
+                    self.assertFalse(torch.equal(proposal[:, self.mask], expected))
+                self.assertTrue(torch.equal(endpoint[:, self.mask], expected))
+
+    def test_refill_matches_masked_velocity_for_path_and_gradients(self) -> None:
         try:
-            import torchdiffeq  # noqa: F401
+            from torchdiffeq import odeint
         except ImportError:
             self.skipTest("torchdiffeq is unavailable.")
+        times = (0.0, 0.13, 0.5, 0.51, 1.0)
+        noise = self.noise.clone().requires_grad_()
+        condition = torch.where(self.mask, self.condition - 0.25, -1.0).requires_grad_()
+
+        def gradients(states):
+            loss = states[..., ~self.mask].square().sum()
+            return torch.autograd.grad(loss, (noise, condition))
+
+        for method in ("rk4", "midpoint", "euler"):
+            with self.subTest(method=method):
+                sampler = SourceFlowODESampler(self.model, method=method, num_steps=4)
+                path = sampler.integrate_trajectory(noise, condition, times)
+                reference = odeint(
+                    lambda t, x: self.model(x, t, condition),
+                    self.model.project_observed(noise, condition),
+                    torch.tensor(times), method=method, options={"step_size": 0.25},
+                )
+                torch.testing.assert_close(path, reference)
+                torch.testing.assert_close(gradients(path), gradients(reference))
+
+    def test_rk4_and_calibration_keep_observed_genes_fixed(self) -> None:
         try:
             from .flow_path_comparison import _path_samples
             from .calibration_method import SharedTranslation

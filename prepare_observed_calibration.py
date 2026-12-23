@@ -83,7 +83,7 @@ def prepare(args: argparse.Namespace) -> Path:
     for domain, checkpoint in (("source", source), ("target", target)):
         if checkpoint is None:
             continue
-        methods = ("source_flow", "stdiff", "spadit") if domain == "source" else ("source_flow",)
+        methods = ("source_flow", "stdiff", "spadit") if domain == "source" else ("source_flow", "stdiff")
         preprocessing = source_preprocessing if domain == "source" else checkpoint.get("preprocessing")
         if (
             checkpoint.get("method") not in methods
@@ -95,6 +95,15 @@ def prepare(args: argparse.Namespace) -> Path:
             or not np.array_equal(checkpoint["mask"], mask)
         ):
             raise ValueError(f"Incompatible {domain} checkpoint for observed calibration.")
+    stdiff_target = None
+    if target is not None and target["method"] == "stdiff":
+        from stdiff_protocol import read_stdiff_metadata, validate_stdiff_checkpoint, validate_stdiff_reference
+
+        stdiff_source = read_stdiff_metadata(source_run, "source")
+        stdiff_target = read_stdiff_metadata(target_run, "target")
+        source_config = validate_stdiff_checkpoint(stdiff_source, source, args.fold)
+        target_config = validate_stdiff_checkpoint(stdiff_target, target, args.fold)
+        validate_stdiff_reference(stdiff_source, stdiff_target, source_config, target_config)
     del source, checkpoint
 
     sc_path = Path(args.sc_path or source_info["sc_h5ad"]).expanduser()
@@ -111,7 +120,15 @@ def prepare(args: argparse.Namespace) -> Path:
         target_validation = None
     else:
         target_spot_protocol = target.get("target_spot_protocol", TARGET_HELD_OUT_SPOTS)
-        target_train, target_validation, target_test = target_spot_partitions(target, st.n_obs)
+        if stdiff_target is not None:
+            from source_flow_training import validate_heldout_target_split
+
+            target_train, target_validation, target_test = validate_heldout_target_split(
+                target, stdiff_target.experiment, st.n_obs,
+                split_seed=stdiff_source.experiment["settings"]["split_seed"],
+            )
+        else:
+            target_train, target_validation, target_test = target_spot_partitions(target, st.n_obs)
     del target
     all_target_spots = target_spot_protocol == TARGET_ALL_SPOTS
 

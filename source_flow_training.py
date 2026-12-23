@@ -660,6 +660,33 @@ def split_target_spots(
     return order[2 * heldout_count :], order[heldout_count : 2 * heldout_count], order[:heldout_count]
 
 
+def validate_heldout_target_split(
+    checkpoint: Mapping[str, Any], experiment: Mapping[str, Any], num_spots: int, *, split_seed: int,
+) -> list[np.ndarray]:
+    """Require the complete, reproducible ST partitions for Experiment B."""
+    split = experiment.get("target_spot_split", {})
+    if (
+        experiment.get("training_domain") != "target"
+        or checkpoint.get("training_domain") != "target"
+        or split.get("protocol") != TARGET_HELD_OUT_SPOTS
+        or checkpoint.get("target_spot_protocol", TARGET_HELD_OUT_SPOTS) != TARGET_HELD_OUT_SPOTS
+        or split.get("seed") != split_seed
+        or experiment.get("settings", {}).get("split_seed") != split_seed
+        or checkpoint.get("training_settings", {}).get("split_seed") != split_seed
+    ):
+        raise ValueError("Experiment B requires target-trained weights and the shared 60/20/20 split seed.")
+    partitions = target_spot_partitions(checkpoint, num_spots)
+    expected = split_target_spots(num_spots, seed=split_seed)
+    if any(not np.array_equal(np.sort(actual), np.sort(wanted.numpy()))
+           for actual, wanted in zip(partitions, expected)):
+        raise ValueError(
+            "Saved ST partitions do not match the complete 60/20/20 split. "
+            "For Flow, train without --all-target-spots or --max-train-samples "
+            "and set --validation-max-samples high enough to cover the validation pool."
+        )
+    return partitions
+
+
 def _resolve_input_paths(
     dataset: str,
     data_root: str,

@@ -107,8 +107,13 @@ def sample_stdiff(
     show_progress: bool = True,
     generator: torch.Generator | None = None,
     progress_label: str = "stDiff sampling",
+    snapshot_callback: Callable[[int, torch.Tensor], None] | None = None,
 ) -> np.ndarray:
-    """Original stDiff stochastic reverse diffusion with hard mask refill."""
+    """Original stochastic reverse diffusion; optionally observe the post-refill chain states.
+
+    The callback receives the number of completed reverse steps (including zero)
+    and the current tensor, which should be treated as read-only.
+    """
 
     model.eval()
     x_t = torch.randn(sample_shape, device=device, generator=generator)
@@ -117,6 +122,8 @@ def sample_stdiff(
         ground_truth, dtype=torch.float32, device=device
     )
     x_t = x_t * (1 - mask_tensor) + gt_tensor * mask_tensor
+    if snapshot_callback is not None:
+        snapshot_callback(0, x_t)
 
     iterator = tqdm(
         list(range(num_steps))[::-1],
@@ -141,6 +148,8 @@ def sample_stdiff(
                 generator=generator,
             )
             x_t = x_t * (1.0 - mask_tensor) + mask_tensor * gt_tensor
+            if snapshot_callback is not None:
+                snapshot_callback(num_steps - time, x_t)
     return x_t.detach().cpu().numpy()
 
 
@@ -588,6 +597,8 @@ def run_inference(
             raise FileNotFoundError(f"Required training metadata not found: {required}")
 
     experiment = load_json(experiment_path)
+    if experiment.get("training_domain", "source") != "source":
+        raise ValueError("Use experiment_b.py to evaluate supervised target stDiff references on held-out spots.")
     data_info = load_json(data_info_path)
     fold_records = load_json(fold_path)
     method = str(experiment["method"]).lower()

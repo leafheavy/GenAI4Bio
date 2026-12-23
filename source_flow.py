@@ -3,8 +3,8 @@
 New source-flow runs use a row-separable backbone whose self-attention is over
 genes within each spot.  The original batch-attention stDiff backbone remains
 available for loading explicitly tagged or legacy checkpoints.  Both variants
-support straight conditional flow matching with fixed observed genes or with
-all genes evolving.
+support straight conditional flow matching with observed genes restored from
+the condition during sampling or with all genes evolving.
 """
 
 from __future__ import annotations
@@ -149,6 +149,8 @@ class SourceFlowModel(nn.Module):
         x: torch.Tensor,
         t: torch.Tensor,
         condition: torch.Tensor,
+        *,
+        step_proposal: bool = False,
     ) -> torch.Tensor:
         if not isinstance(t, torch.Tensor):
             t = torch.as_tensor(t, device=x.device, dtype=x.dtype)
@@ -164,7 +166,9 @@ class SourceFlowModel(nn.Module):
             t=t * self.time_embedding_scale,
             y=condition,
         )
-        if self.observed_mask is not None:
+        # Only a sampler that restores the condition after each step may use
+        # the raw proposal. Training and path diagnostics need a tangent field.
+        if self.observed_mask is not None and not step_proposal:
             velocity = velocity.masked_fill(self.observed_mask, 0.0)
         return velocity
 
@@ -298,7 +302,7 @@ def _require_torchdiffeq():
 
 
 class SourceFlowODESampler(nn.Module):
-    """Differentiable integration of the frozen source field via torchdiffeq."""
+    """Differentiable integration of the frozen field, with optional observations."""
 
     def __init__(
         self,
@@ -365,12 +369,18 @@ class SourceFlowODESampler(nn.Module):
             raise ValueError("Trajectory times must be strictly increasing in [0, 1].")
         if self.flow_mode == MISSING_ONLY_FLOW:
             initial_state = self.vector_field.project_observed(initial_state, condition)
-        odeint = _require_torchdiffeq()
         integration_times = torch.as_tensor(
             times,
             device=initial_state.device,
             dtype=initial_state.dtype,
         )
+        if self.flow_mode == MISSING_ONLY_FLOW and self.method in {"rk4", "midpoint", "euler"}:
+            return self._integrate_with_refill(
+                initial_state, condition, integration_times,
+                step_size=float(times[-1] - times[0]) / self.num_steps,
+            )
+
+        odeint = _require_torchdiffeq()
 
         def dynamics(time: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
             return self.vector_field(state, time, condition)
@@ -396,6 +406,56 @@ class SourceFlowODESampler(nn.Module):
         if self.flow_mode == MISSING_ONLY_FLOW:
             path = self.vector_field.project_observed(path, condition)
         return path
+
+    def _integrate_with_refill(
+        self,
+        state: torch.Tensor,
+        condition: torch.Tensor,
+        times: torch.Tensor,
+        *,
+        step_size: float,
+    ) -> torch.Tensor:
+        """Restore observed genes after every fixed step, even for endpoint-only calls.
+
+        As in stDiff, the proposal may move every coordinate. Each internal
+        field evaluation also projects its input so an untrained observed
+        output cannot influence a later RK stage. Use the same RK4 3/8 rule
+        and linear output interpolation as torchdiffeq's fixed-grid solver.
+        """
+        grid = torch.arange(self.num_steps + 1, dtype=times.dtype, device=times.device)
+        grid = grid * step_size + times[0]
+        grid[-1] = times[-1]
+        # Endpoint-only calls need no readout search or GPU synchronization.
+        readouts = []
+        if len(times) > 2:
+            # An early readout can round to the start in the state dtype.
+            readouts = torch.searchsorted(grid, times[1:-1]).clamp_min(1).tolist()
+        path = [state]
+
+        def propose(t, x):
+            return self.vector_field(x, t, condition, step_proposal=True)
+
+        for i, (t0, t1) in enumerate(zip(grid[:-1], grid[1:]), start=1):
+            dt = t1 - t0
+            k1 = propose(t0, state)
+            if self.method == "rk4":
+                k2 = propose(t0 + dt * (1 / 3), state + dt * k1 * (1 / 3))
+                k3 = propose(t0 + dt * (2 / 3), state + dt * (k2 - k1 * (1 / 3)))
+                k4 = propose(t1, state + dt * (k1 - k2 + k3))
+                update = (k1 + 3 * (k2 + k3) + k4) * dt * 0.125
+            elif self.method == "midpoint":
+                update = dt * propose(t0 + dt * 0.5, state + k1 * (dt * 0.5))
+            else:
+                update = dt * k1
+
+            restored = self.vector_field.project_observed(state + update, condition)
+            while len(path) <= len(readouts) and readouts[len(path) - 1] == i:
+                t = times[len(path)]
+                interpolated = state + ((t - t0) / dt) * (restored - state)
+                path.append(torch.where(t == t1, restored, interpolated))
+            state = restored
+        path.append(state)
+        return torch.stack(path)
 
     def integrate_to(
         self,

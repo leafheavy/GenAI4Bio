@@ -234,6 +234,24 @@ def train_one_fold(
     return history, optimizer
 
 
+@torch.no_grad()
+def _stdiff_validation_loss(model, data, indices, settings, device) -> float:
+    loader = get_data_loader(
+        data.spatial_expression[indices], data.spatial_condition[indices],
+        batch_size=settings.batch_size, is_shuffle=False, seed=settings.model_seed,
+        num_workers=settings.num_workers,
+    )
+    model.eval()
+    set_seed(settings.model_seed, deterministic=settings.deterministic)
+    scheduler = build_noise_scheduler("stdiff", settings.diffusion_steps)
+    mask = torch.as_tensor(data.mask, device=device)
+    total = 0.0
+    for expression, condition in loader:
+        loss = _diffusion_loss(model, scheduler, expression.to(device), condition.to(device), mask)
+        total += float(loss.item()) * len(expression)
+    return total / len(indices)
+
+
 def _resolve_input_paths(
     dataset: str | int,
     data_root: str | Path,
@@ -264,27 +282,63 @@ def train_experiment(
     method: str,
     *,
     output_dir: str | Path | None = None,
-    dataset: str | int = "dataset5",
+    dataset: str | int | None = None,
     data_root: str | Path = DEFAULT_DATA_ROOT,
     sc_path: str | Path | None = None,
     spatial_path: str | Path | None = None,
-    seed: int = 0,
+    seed: int | None = None,
     train_params: Mapping[str, Any] | None = None,
     device: str | torch.device | None = None,
     allow_existing: bool = False,
     architecture: str | None = None,
+    training_domain: str = "source",
+    source_run_dir: str | Path | None = None,
+    fold: int | None = None,
 ) -> Path:
     """Train all gene folds and save portable, structured checkpoints."""
 
     method_key = method.strip().lower()
+    target_training = training_domain == "target"
+    if training_domain not in ("source", "target") or (target_training and method_key != "stdiff"):
+        raise ValueError("Supervised target training is available for stDiff.")
+    if target_training != (source_run_dir is not None):
+        raise ValueError("Provide --source-run-dir for supervised target stDiff training.")
+    reference = None
+    if target_training:
+        from source_flow import TARGET_HELD_OUT_SPOTS
+        from source_flow_training import _atomic_torch_save, split_target_spots
+        from stdiff_protocol import load_stdiff_checkpoint, read_stdiff_metadata
+
+        reference = read_stdiff_metadata(source_run_dir, "source")
+    settings_values = {}
+    if reference is not None:
+        source_settings = reference.experiment["settings"]
+        settings_values.update({
+            key: value for key, value in source_settings.items()
+            if key in TrainSettings.__dataclass_fields__
+        })
+        settings_values["augment_source"] = False
+        architecture = architecture or reference.experiment["model"].get("architecture", GENE_ATTENTION)
+        dataset = dataset if dataset is not None else reference.data_info["dataset"]
+        if sc_path is None and spatial_path is None:
+            sc_path, spatial_path = reference.data_info["sc_h5ad"], reference.data_info["spatial_h5ad"]
     architecture = resolve_attention_architecture(method_key, architecture)
-    settings_values = dict(train_params or {})
-    settings_values.setdefault("split_seed", seed)
+    settings_values.update({key: value for key, value in (train_params or {}).items() if value is not None})
+    if seed is not None and (train_params or {}).get("split_seed") is None:
+        settings_values["split_seed"] = seed
+    if target_training and (settings_values.get("augment_source") or architecture != GENE_ATTENTION):
+        raise ValueError("Target training uses unaugmented ST spots and gene attention.")
     settings = TrainSettings.from_mapping(
         method_key, settings_values, architecture=architecture
     )
+    if reference is not None and any(
+        getattr(settings, key) != source_settings[key] for key in ("n_splits", "split_seed", "diffusion_steps")
+    ):
+        raise ValueError("Target stDiff must share the source gene split and diffusion schedule.")
+    if settings.split_seed < 0 or settings.model_seed < 0:
+        raise ValueError("Split and model seeds must be nonnegative.")
     sc_file, spatial_file, dataset_name = _resolve_input_paths(
-        dataset, data_root, sc_path, spatial_path
+        dataset if dataset is not None else "dataset5", data_root, sc_path, spatial_path
     )
     if output_dir is None:
         if method_key != "spadit":
@@ -295,6 +349,8 @@ def train_experiment(
     existing_experiment_path = run_dir / "experiment.json"
     if existing_experiment_path.is_file():
         existing = load_json(existing_experiment_path)
+        if existing.get("training_domain", "source") != training_domain:
+            raise ValueError("Choose a separate output directory for source and target training.")
         if existing.get("preprocessing", LEGACY_PREPROCESSING) != GENE_LOCAL_PREPROCESSING:
             raise ValueError("Existing run uses legacy preprocessing; choose a new output directory.")
         existing_settings = existing.get("settings", {})
@@ -338,6 +394,9 @@ def train_experiment(
         n_splits=settings.n_splits,
         random_state=settings.split_seed,
     )
+    selected_folds = folds if fold is None else [item for item in folds if item.fold == fold]
+    if not selected_folds:
+        raise ValueError(f"Expected fold between 1 and {len(folds)}.")
     classes = _imdt_classes(prepared) if method_key == "imdt" else 6
 
     data_info = {
@@ -356,9 +415,6 @@ def train_experiment(
         data_info["spatial_leiden_classes"] = int(
             len(np.unique(prepared.spatial_labels))
         )
-    save_json(data_info, run_dir / "data_info.json")
-    save_json(fold_records(folds), run_dir / "gene_folds.json")
-
     experiment = {
         "method": method_key,
         "preprocessing": GENE_LOCAL_PREPROCESSING,
@@ -382,6 +438,35 @@ def train_experiment(
             "imdt_default_repaint": False if method_key == "imdt" else None,
         },
     }
+    if reference is not None:
+        if (
+            any(data_info[key] != reference.data_info[key] for key in ("sc_sha256", "spatial_sha256", "genes"))
+            or fold_records(folds) != reference.folds
+        ):
+            raise ValueError("Target stDiff input files or gene folds differ from the source run.")
+        reference_config = None
+        for item in selected_folds:
+            source_checkpoint, source_config = load_stdiff_checkpoint(reference, item.fold)
+            if any(source_config.get(key) != experiment["model"][key] for key in (
+                "architecture", "input_size", "hidden_size", "depth", "num_heads", "mlp_ratio",
+            )) or (reference_config is not None and reference_config != source_config):
+                raise ValueError("Target stDiff must share the source model configuration.")
+            reference_config = source_config
+            del source_checkpoint
+        experiment["model"] = reference_config
+        train_indices, validation_indices, test_indices = (
+            indices.numpy() for indices in split_target_spots(len(prepared.spatial_array), seed=settings.split_seed)
+        )
+        experiment.update(
+            training_domain="target",
+            target_spot_split={
+                "protocol": TARGET_HELD_OUT_SPOTS, "seed": settings.split_seed, "shared_across_gene_folds": True,
+            },
+        )
+        experiment["algorithm_notes"].update(
+            training_samples="target_spatial_train", checkpoint_selection="last_epoch",
+            target_validation="final_checkpoint_loss",
+        )
     if method_key == "spadit":
         experiment["model"].update(
             input_size=prepared.spatial_array.shape[0],
@@ -396,16 +481,30 @@ def train_experiment(
             "objective": "sparse_weighted_x_pred_without_entry_mask",
             "sampler": "x_pred_euler_noise_to_data",
         }
+    if existing_experiment_path.is_file() and (target_training or fold is not None):
+        existing_data_info = load_json(run_dir / "data_info.json")
+        if (
+            any(existing.get(key) != experiment.get(key) for key in ("settings", "model", "target_spot_split"))
+            or any(existing_data_info.get(key) != data_info[key] for key in ("sc_sha256", "spatial_sha256", "genes"))
+            or load_json(run_dir / "gene_folds.json") != fold_records(folds)
+        ):
+            raise ValueError("Existing training run differs from this configuration.")
+    save_json(data_info, run_dir / "data_info.json")
+    save_json(fold_records(folds), run_dir / "gene_folds.json")
     save_json(experiment, run_dir / "experiment.json")
 
     all_history: list[dict[str, float | int | str]] = []
-    for fold in folds:
+    for fold in selected_folds:
         # Reset model/CUDA seeds for every fold.
         set_seed(settings.model_seed, deterministic=settings.deterministic)
         fold_data = build_fold_data(prepared, fold, method=method_key)
+        expression, condition = fold_data.train_expression, fold_data.train_condition
+        if reference is not None:
+            expression = fold_data.spatial_expression[train_indices]
+            condition = fold_data.spatial_condition[train_indices]
         train_loader = get_data_loader(
-            fold_data.train_expression,
-            fold_data.train_condition,
+            expression,
+            condition,
             batch_size=settings.batch_size,
             is_shuffle=True,
             seed=settings.model_seed,
@@ -442,10 +541,30 @@ def train_experiment(
             "training_settings": asdict(settings),
             "epoch": settings.epochs,
         }
-        torch.save(checkpoint, checkpoint_dir / f"fold_{fold.fold:02d}.pt")
+        if reference is not None:
+            validation_loss = _stdiff_validation_loss(model, fold_data, validation_indices, settings, resolved_device)
+            if not np.isfinite(validation_loss) or not np.isfinite([entry["loss"] for entry in history]).all():
+                raise FloatingPointError("Target stDiff produced a nonfinite training or validation loss.")
+            checkpoint.update(
+                preprocessing=GENE_LOCAL_PREPROCESSING, training_domain="target", training_status="complete",
+                target_spot_protocol=TARGET_HELD_OUT_SPOTS, train_indices=train_indices,
+                validation_indices=validation_indices, target_transfer_spot_indices=test_indices,
+                checkpoint_selection="last_epoch", target_validation_loss=validation_loss,
+            )
+        checkpoint_path = checkpoint_dir / f"fold_{fold.fold:02d}.pt"
+        if target_training:
+            _atomic_torch_save(checkpoint, checkpoint_path)
+        else:
+            torch.save(checkpoint, checkpoint_path)
 
     history_frame = pd.DataFrame(all_history)
-    history_frame.to_csv(run_dir / "train_history.csv", index=False)
+    history_path = run_dir / "train_history.csv"
+    if allow_existing and history_path.is_file():
+        previous = pd.read_csv(history_path)
+        history_frame = pd.concat(
+            [previous[~previous["fold"].isin(history_frame["fold"])], history_frame], ignore_index=True,
+        )
+    history_frame.to_csv(history_path, index=False)
     if settings.make_plots and not history_frame.empty:
         _plot_training_history(
             history_frame,
@@ -462,7 +581,7 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=(GENE_ATTENTION, BATCH_ATTENTION),
         help="Default: gene_attention for stDiff, batch_attention for IMD-T and SpaDiT.",
     )
-    parser.add_argument("--dataset", default="dataset5")
+    parser.add_argument("--dataset", help="Default dataset5, or the source benchmark for target training.")
     parser.add_argument("--data-root", default=str(DEFAULT_DATA_ROOT))
     parser.add_argument("--sc-path", default=None)
     parser.add_argument("--spatial-path", default=None)
@@ -477,7 +596,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--hidden-size", type=int, help="Default: 256 for SpaDiT and gene attention, 1024 otherwise."
     )
-    parser.add_argument("--heads", type=int, default=16)
+    parser.add_argument("--heads", type=int)
     parser.add_argument("--depth", type=int, help="Default: 16 for SpaDiT, 6 otherwise.")
     parser.add_argument("--steps", type=int, help="Default: 100 for SpaDiT, 1500 otherwise.")
     parser.add_argument("--epochs", type=int, help="Default: 1000 for SpaDiT, 900 otherwise.")
@@ -485,15 +604,19 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--augment-source",
         action="store_true",
+        default=None,
         help="Duplicate source cells with a fixed expression offset.",
     )
     parser.add_argument(
         "--noise-std",
         type=float,
-        default=10.0,
         help="Fixed expression offset used with --augment-source (default: 10.0).",
     )
-    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--seed", type=int, help="Gene split seed (default: 0, or the source split seed for target training).")
+    parser.add_argument("--model-seed", type=int, help="Training randomness seed.")
+    parser.add_argument("--fold", type=int, help="Train only this gene fold; default: all folds.")
+    parser.add_argument("--training-domain", choices=("source", "target"), default="source")
+    parser.add_argument("--source-run-dir", help="Source stDiff run to match when training a supervised target model.")
     parser.add_argument("--allow-existing", action="store_true")
     parser.add_argument("--no-progress", action="store_true")
     parser.add_argument("--no-plots", action="store_true")
@@ -513,6 +636,9 @@ def main() -> None:
         device=args.device,
         allow_existing=args.allow_existing,
         architecture=args.architecture,
+        training_domain=args.training_domain,
+        source_run_dir=args.source_run_dir,
+        fold=args.fold,
         train_params={
             "batch_size": args.batch_size,
             "hidden_size": args.hidden_size,
@@ -523,6 +649,7 @@ def main() -> None:
             "learning_rate": args.learning_rate,
             "augment_source": args.augment_source,
             "noise_std": args.noise_std,
+            "model_seed": args.model_seed,
             "show_progress": not args.no_progress,
             "make_plots": not args.no_plots,
         },

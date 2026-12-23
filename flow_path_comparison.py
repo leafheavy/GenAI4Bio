@@ -164,6 +164,10 @@ class PotentialBasis:
     def velocity(self, states: np.ndarray, coefficients: np.ndarray) -> np.ndarray:
         return (self.factors(states) * coefficients) @ self.directions
 
+    def gram(self, states: np.ndarray) -> np.ndarray:
+        factors = self.factors(states)
+        return (factors.T @ factors / len(states)) * (self.directions @ self.directions.T)
+
     def fit(self, states: np.ndarray, velocity: np.ndarray, ridge: float) -> np.ndarray:
         # Weak continuity equation: E[grad psi_i · grad phi] = E[grad psi_i · dx/dt].
         # Factoring each gradient as a scalar times a direction avoids an N x K x G tensor.
@@ -434,6 +438,14 @@ def _candidate_path_loss(
     return float(np.mean(np.sum(difference ** 2, axis=1))) / 2
 
 
+def _matched_midpoints(source: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, float]:
+    """Equal-mass empirical W2 midpoint and squared transport cost."""
+    distances = cdist(source, target, metric="sqeuclidean")
+    source_order, target_order = linear_sum_assignment(distances)
+    midpoint = (source[source_order] + target[target_order]) / 2
+    return midpoint, float(distances[source_order, target_order].mean())
+
+
 def _compare_time_and_candidates(
     source_states: np.ndarray,
     source_velocity: np.ndarray,
@@ -458,9 +470,7 @@ def _compare_time_and_candidates(
     target_eval = target_states[fit_samples:]
 
     # Equal-mass empirical W2 midpoint in the shared Euclidean missing-gene space.
-    distances = cdist(source_eval, target_eval, metric="sqeuclidean")
-    source_order, target_order = linear_sum_assignment(distances)
-    midpoint = (source_eval[source_order] + target_eval[target_order]) / 2
+    midpoint, cost = _matched_midpoints(source_eval, target_eval)
     if baseline_reference is not None:
         baseline_reference["center"] = basis.center
         baseline_reference["bandwidth"] = basis.bandwidth
@@ -471,7 +481,7 @@ def _compare_time_and_candidates(
     scores = {
         "squared_velocity_gap_per_gene": squared_gap / difference.shape[1],
         "half_squared_velocity_gap": squared_gap / 2,
-        "w2_squared_per_gene": float(distances[source_order, target_order].mean() / difference.shape[1]),
+        "w2_squared_per_gene": cost / difference.shape[1],
         "source_weak_residual_rms": probe.weak_residual(
             source_eval, basis.velocity(source_eval, source_coef) - source_velocity[fit_samples:]
         ),
@@ -487,9 +497,14 @@ def _compare_time_and_candidates(
         calibrated_difference = basis.velocity(midpoint, calibrated_coef - target_coef)
         calibrated_gap = float(np.mean(np.sum(calibrated_difference ** 2, axis=1))) / 2
         calibrated_eval = calibrated_states[fit_samples:]
+        _, calibrated_cost = _matched_midpoints(calibrated_eval, target_eval)
+        correction = calibrated_difference - difference
         scores.update(
             calibrated_half_squared_velocity_gap=calibrated_gap,
             half_squared_velocity_gap_reduction=squared_gap / 2 - calibrated_gap,
+            calibrated_w2_squared_per_gene=calibrated_cost / difference.shape[1],
+            calibration_alignment=float(-np.mean(np.sum(difference * correction, axis=1))),
+            calibration_movement_cost=float(np.mean(np.sum(correction ** 2, axis=1))) / 2,
             calibrated_source_weak_residual_rms=probe.weak_residual(
                 calibrated_eval,
                 basis.velocity(calibrated_eval, calibrated_coef) - calibrated_velocity[fit_samples:],
