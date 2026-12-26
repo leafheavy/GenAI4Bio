@@ -37,7 +37,7 @@ def _save_spatial_calibration(output: Path, name: str, base: dict) -> Path:
     return output
 
 
-def prepare(args: argparse.Namespace) -> Path:
+def prepare(args: argparse.Namespace, *, condition_shift: float | None = None) -> Path:
     try:
         from .Dataloader import GENE_LOCAL_PREPROCESSING, read_h5ad, scale_gene_local
         from .source_flow import TARGET_ALL_SPOTS, TARGET_HELD_OUT_SPOTS, target_spot_partitions
@@ -48,6 +48,8 @@ def prepare(args: argparse.Namespace) -> Path:
     requested = getattr(args, "calibration_method", DEFAULT_CALIBRATION_METHOD)
     spatial_base = SPATIAL_MEAN_BASES.get(requested)
     method_name = spatial_base or requested
+    if condition_shift is not None and (requested != "translation" or not args.target_run_dir):
+        raise ValueError("Controlled shifts require held-out Translation calibration.")
     source_run = Path(args.source_run_dir).expanduser()
     target_run = Path(args.target_run_dir).expanduser() if args.target_run_dir else None
     source_info = load_json(source_run / "data_info.json")
@@ -157,13 +159,15 @@ def prepare(args: argparse.Namespace) -> Path:
         "seed": args.seed,
         "max_fit_rows": args.max_fit_rows,
     }
+    if condition_shift is not None:
+        metadata["condition_shift"] = condition_shift
     if spatial_base:
         base_path = output / calibration_filename("calibration.json", spatial_base)
         try:
             base = load_json(base_path)
         except FileNotFoundError:
             base = None
-        if base is not None and all(base.get(key) == value for key, value in metadata.items()):
+        if base is not None and "condition_shift" not in base and all(base.get(key) == value for key, value in metadata.items()):
             try:
                 _, method = prepared_calibration_method(base, spatial_base)
                 method.read_selected(base)
@@ -184,7 +188,10 @@ def prepare(args: argparse.Namespace) -> Path:
             raise ValueError("Raw observed expression must be finite and nonnegative.")
         scale_gene_local(matrix)
         values = matrix.X.toarray() if hasattr(matrix.X, "toarray") else matrix.X
-        return np.asarray(values, dtype=np.float64) * 2 - 1
+        expression = np.asarray(values, dtype=np.float64) * 2 - 1
+        if condition_shift is not None and adata is st:
+            expression += condition_shift
+        return expression
 
     source_fit = observed(sc, subset(source_train))
     target_fit = observed(st, target_train if all_target_spots else subset(target_train))

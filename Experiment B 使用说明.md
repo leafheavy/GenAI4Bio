@@ -170,3 +170,26 @@ python experiment_b.py summarize "${FOLD_DIR_ARGS[@]}" --output-dir "$ROOT/summa
 | `summary.json` | 配置、权重与数据哈希、测试索引、每个目标 seed 风险、种子均值和样本标准差、源两臂配对补全均值与有效基因数。 |
 
 原式（P.7）的 `L_path_base` 和 `L_path_calibrated` 保留 $1/2$。`*_per_gene` 以本折缺失维数归一化。`summary/summary.json` 中的路径风险先对每个目标 seed 五折等权平均，再求种子均值及样本标准差（只有一个 seed 时标准差为 `null`）。缺少某一折有效配对基因的补全指标，其五折汇总值为 `null`，并记录定义折数。
+
+## 6. 平移校准的配对端点诊断
+
+当 `CAL_METHOD=translation` 时，可在第 3 节实际评估的命令中追加 `--translation-diagnostics`。每折多生成一个 `evaluation/foldN/translation_diagnostics.json`。四组端点复用已采样的两条源臂，在相同测试 spots、相同缺失基因和同批噪声上比较。令 $X(c)$ 为无校准的源模型终点，$\delta$ 为该折已选定的平移量。
+
+| 诊断组 | 模型坐标中的终点 |
+|---|---|
+| `baseline` | $X(c)$ |
+| `input_only` | $X(c-\delta)$，由完整平移臂减去 $\delta$ |
+| `output_only` | $X(c)+\delta$ |
+| `full_translation` | $X(c-\delta)+\delta$ |
+
+`by_k` 中 `k=1` 取每个 spot 的第一条评价 draw，其零基索引为 `fit_samples`。另一项的 `k` 为 `evaluation_samples`，使用全部评价 draws 的均值。两项都在取终点后转回 `[0,1]` 并裁剪，保持当前实验的 ODE 步数、stDiff 反向链和测试划分。历史表格在单轨迹协议下使用 375 步 Flow，正式 Experiment B 使用 20 步。
+
+每个诊断组的 `paired_completion` 沿用正文指标和有限基因配对规则。`calibrated_mean` 为该组均值，`delta` 为该组减同一 `k` 的基线，`paired_genes` 记录有效基因数。`preclip_outside_fraction` 是转回 `[0,1]` 前，相应终点在模型坐标中越出 `[-1,1]` 的 spot × 缺失基因元素比例。该比例使用 `1e-6` 的边界容差处理反平移时的浮点舍入，指标评分沿用原裁剪。`observed_test_input_outside_model_range_fraction` 以相同容差记录模型实际接收的已测条件在基线和输入反平移后的越界比例。
+
+`observed_test_mmd_squared` 用 `source_observed_test.npy` 中留出的 SC 测试细胞，以及实际参与评估的 ST 测试 spots 的已测基因。在校准训练数据确定的固定 RBF 带宽下计算源观测平移前后相对 ST 观测的 MMD²，`delta` 为平移后减平移前。该分数用于测试报告。诊断文件只保存汇总值，常规路径和补全报告沿用原评估流程。
+
+## 7. 长折评估的断点恢复
+
+可在实际评估命令中追加 `--resume-spots "$ROOT/resume/fold${fold}"`。缓存目录与 `--output-dir` 分开，每折使用独立目录。进程中断后，用相同的参数和两个目录重新运行。程序核对输入、权重及校准文件的哈希、代码和软件版本、抽样设置、目标种子、测试 spot 顺序及诊断选项。
+
+每完成一个 spot，程序原子保存对应的路径分数和终点评分所需的预测统计。恢复时按原顺序推进各 spot 的随机数，只为未完成的 spots 调用模型。完整报告发布后移除临时终点缓存，缓存目录保留 `manifest.json` 供核对。

@@ -20,6 +20,7 @@ from tqdm import tqdm
 
 try:
     from .calibration_method import (
+        read_selected_calibration,
         CALIBRATION_CHOICES, CALIBRATION_METHODS, SPATIAL_MEAN_BASES, SPATIAL_MEAN_NEIGHBORS, CalibrationAdapter,
         ObservedCalibrationAdapter, SharedTranslation, calibration_filename, calibration_outputs,
         load_calibration_artifact, validate_calibration_context,
@@ -34,6 +35,7 @@ try:
     from .utils import ensure_output_dir, load_json, nearest_spatial_rows, resolve_device, save_json, sha256_file
 except ImportError:
     from calibration_method import (
+        read_selected_calibration,
         CALIBRATION_CHOICES, CALIBRATION_METHODS, SPATIAL_MEAN_BASES, SPATIAL_MEAN_NEIGHBORS, CalibrationAdapter,
         ObservedCalibrationAdapter, SharedTranslation, calibration_filename, calibration_outputs,
         load_calibration_artifact, validate_calibration_context,
@@ -102,7 +104,7 @@ def _calibration_metadata(
         {"target_spot_protocol": TARGET_HELD_OUT_SPOTS, **metadata},
         data_info=source_info, fold=args.fold, observed_genes=observed_genes,
         preprocessing=source.checkpoint["preprocessing"], target_spot_protocol=target_spot_protocol,
-        test_indices=test_indices,
+        test_indices=test_indices, condition_shift=getattr(args, "condition_shift", None),
     )
     return file_method, metadata, method_name, method
 
@@ -1301,6 +1303,8 @@ def _load_completion_source_scores(
             "target_spot_protocol": saved.get("target_spot_protocol"),
         }
         changed.extend(name for name, value in saved_calibration.items() if value != full_calibration[name])
+        if saved.get("translation_alpha", 1.0) != full_calibration.get("translation_alpha", 1.0):
+            changed.append("translation_alpha")
     if changed:
         evaluation = "identity/full evaluation" if full_calibration is not None else "identity evaluation"
         raise ValueError(f"Cannot reuse {summary_path}: {evaluation} differs in {', '.join(changed)}.")
@@ -1342,7 +1346,9 @@ def _run_completion_metrics(args: argparse.Namespace, device: torch.device) -> N
             )
             if ablation and method_name != "translation":
                 raise ValueError("Completion ablation requires a prepared translation calibration.")
-            selected_calibration, selected_parameters = method.read_selected(metadata)
+            selected_calibration, selected_parameters = read_selected_calibration(
+                method, metadata, getattr(args, "translation_alpha", 1.0),
+            )
             output_method = requested_method if spatial_base else method_name
             calibration_context = {
                 "target_spot_protocol": target_spot_protocol,
@@ -1482,6 +1488,7 @@ def _merge_completion_ablation(output: Path) -> None:
     changed.extend(name for name in (
         "preprocessing", "target_spot_protocol", "evaluated_spot_indices", "missing_genes",
         "calibration_method", "calibration_artifact_method", "selected_delta",
+        "translation_alpha", "applied_delta",
         "source_identity_reused_from", "source_mmd_reused_from",
     ) if input_report.get(name) != output_report.get(name))
     if input_report.get("flow_mode", FULL_GENE_FLOW) != output_report.get("flow_mode", FULL_GENE_FLOW):
@@ -1768,7 +1775,13 @@ def main(
     parser.add_argument("--ridge", type=float, default=1e-4)
     parser.add_argument("--seed", type=int, default=1202)
     parser.add_argument("--allow-failed-performance", action="store_true", help="Allow diagnostic use of completed checkpoints below their validation thresholds.")
+    parser.add_argument("--translation-alpha", "--alpha", type=float, default=1.0)
     args = parser.parse_args(argv)
+    if args.translation_alpha != 1 and (
+        not args.completion_metrics or args.calibration_method not in (None, "translation")
+        or args.completion_ablation == "merge"
+    ):
+        parser.error("--translation-alpha applies to Translation completion evaluation only.")
     if args.completion_ablation == "merge":
         if not args.output_dir:
             parser.error("--completion-ablation merge requires --output-dir.")

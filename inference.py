@@ -29,6 +29,7 @@ from calibration_method import (
     calibration_filename,
     calibration_outputs,
     load_calibration_artifact,
+    read_selected_calibration,
     validate_calibration_context,
 )
 from metric import completion_improvement, score_completion, summarize_gene_metrics, unit_expression
@@ -401,7 +402,7 @@ StDiffCalibration = FoldCalibration  # Compatibility with existing stDiff experi
 
 def _load_fold_calibrations(
     directories: Sequence[str | Path], method: str, *,
-    folds: Sequence[GeneFold], data_info: dict, num_spots: int,
+    folds: Sequence[GeneFold], data_info: dict, num_spots: int, translation_alpha: float = 1.0,
 ) -> dict[int, FoldCalibration]:
     by_fold = {fold.fold: fold for fold in folds}
     genes = np.asarray(data_info["genes"])
@@ -441,7 +442,7 @@ def _load_fold_calibrations(
             observed_genes=np.delete(genes, missing).tolist(), preprocessing=GENE_LOCAL_PREPROCESSING,
             target_spot_protocol=protocol, test_indices=spots,
         )
-        adapter, parameters = definition.read_selected(metadata)
+        adapter, parameters = read_selected_calibration(definition, metadata, translation_alpha)
         calibrations[fold_number] = FoldCalibration(adapter, spots, {
             "calibration_file": str(artifact),
             "calibration_artifact_method": metadata["method"],
@@ -584,9 +585,12 @@ def run_inference(
     allow_existing: bool = False,
     calibration_dirs: Sequence[str | Path] = (),
     calibration_method: str = DEFAULT_CALIBRATION_METHOD,
+    translation_alpha: float = 1.0,
 ) -> pd.DataFrame:
     """Generate predictions, or evaluate paired completion on prepared folds."""
 
+    if translation_alpha != 1 and (not calibration_dirs or calibration_method != "translation"):
+        raise ValueError("--translation-alpha requires a prepared Translation calibration.")
     checkpoints_path = Path(checkpoint_dir).expanduser().resolve()
     training_dir = checkpoints_path.parent
     experiment_path = training_dir / "experiment.json"
@@ -646,7 +650,7 @@ def run_inference(
     if calibration_dirs:
         calibrations = _load_fold_calibrations(
             calibration_dirs, calibration_method, folds=folds, data_info=data_info,
-            num_spots=len(prepared.spatial_array),
+            num_spots=len(prepared.spatial_array), translation_alpha=translation_alpha,
         )
         folds = [fold for fold in folds if fold.fold in calibrations]
         checkpoint_files = [checkpoints_path / f"fold_{fold.fold:02d}.pt" for fold in folds]
@@ -920,6 +924,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--calibration-method", "--calibration_method", choices=tuple(CALIBRATION_METHODS),
         default=DEFAULT_CALIBRATION_METHOD,
     )
+    parser.add_argument("--translation-alpha", "--alpha", type=float, default=1.0)
     parser.add_argument("--use-repaint", action="store_true")
     parser.add_argument("--no-progress", action="store_true")
     parser.add_argument("--allow-existing", action="store_true")
@@ -944,6 +949,7 @@ def main() -> None:
         allow_existing=args.allow_existing,
         calibration_dirs=args.calibration_dir or (),
         calibration_method=args.calibration_method,
+        translation_alpha=args.translation_alpha,
     )
 
 

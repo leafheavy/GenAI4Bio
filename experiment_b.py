@@ -3,27 +3,35 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+import hashlib
+from importlib.metadata import PackageNotFoundError, version
+import json
+import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 import numpy as np
 import pandas as pd
 import torch
 from tqdm import tqdm
 
-from calibration_method import CALIBRATION_METHODS, calibration_filename
+from calibration_method import CALIBRATION_METHODS, SharedTranslation, calibration_filename, read_selected_calibration
 from flow_path_comparison import (
     _calibration_metadata, _compare_time, _evaluation_plan, _load_pairs,
     _paired_run_dirs, _path_samples, _spot_inputs,
 )
-from metric import score_completion, unit_expression
+from metric import fixed_rbf_mmd_squared, score_completion, unit_expression
 from random_re_masking import build_masked_condition
 from snapshot_path import compare_snapshots
 from source_flow import TARGET_HELD_OUT_SPOTS, source_flow_architecture, source_flow_mode, target_spot_partitions
-from utils import ensure_output_dir, load_json, resolve_device, save_json, sha256_file
+from utils import ensure_output_dir, environment_snapshot, load_json, resolve_device, save_json, sha256_file
 
 
 METRICS = ("MSE", "SPCC", "SSIM", "RMSE", "JS")
+TRANSLATION_ARMS = ("baseline", "input_only", "output_only", "full_translation")
+PRECLIP_TOLERANCE = 1e-6
 RISK_COLUMNS = (
     "L_path_base", "L_path_calibrated", "G_dyn",
     "L_path_base_per_gene", "L_path_calibrated_per_gene", "G_dyn_per_gene",
@@ -164,7 +172,7 @@ def _selected_calibration(args, source, partitions):
     }, len(source.spot_names))
     if [np.sort(indices).tolist() for indices in actual] != partitions:
         raise ValueError("Calibration and target training use different ST partitions.")
-    adapter, parameters = definition.read_selected(metadata)
+    adapter, parameters = read_selected_calibration(definition, metadata, getattr(args, "translation_alpha", 1.0))
     path = Path(args.calibration_dir).expanduser().resolve() / calibration_filename("calibration.json", file_method)
     report = {
         "method": method_name, "file": str(path), "sha256": sha256_file(path),
@@ -193,7 +201,10 @@ def _stdiff_snapshots(args, model, scheduler, condition, source, spot, steps, de
     def capture(completed_steps, states):
         if completed_steps in wanted:
             values = states[:, missing].cpu().numpy()
-            snapshots.append(calibration.forward_condition(values) if calibration is not None else values)
+            if calibration is not None:
+                transform = getattr(calibration, "forward_missing", None) or calibration.forward_condition
+                values = transform(values)
+            snapshots.append(values)
 
     sample_stdiff(
         model, loader, scheduler, mask=source.observed_mask.numpy(), ground_truth=values,
@@ -269,6 +280,67 @@ def _paired_completion(base: pd.DataFrame, calibrated: pd.DataFrame):
     return table, summary
 
 
+def _translation_endpoint_arms(base, calibrated, delta):
+    """Recover the two ablations from pre-clipping endpoints at the same draws."""
+    return {
+        "baseline": base,
+        "input_only": calibrated - delta,
+        "output_only": base + delta,
+        "full_translation": calibrated,
+    }
+
+
+def _outside_model_range_fraction(predictions):
+    values = np.asarray(predictions)
+    # Reversing a float32 translation can move an exact boundary by a few ulps.
+    return float(np.mean(np.abs(values) > 1.0 + PRECLIP_TOLERANCE))
+
+
+def _translation_completion(truth, genes, endpoints, existing_scores=None):
+    scores = {} if existing_scores is None else existing_scores.copy()
+    for arm, predictions in endpoints.items():
+        if arm not in scores:
+            scores[arm] = _endpoint_scores(truth, predictions, genes)
+    return {
+        arm: {
+            "preclip_outside_fraction": _outside_model_range_fraction(endpoints[arm]),
+            "paired_completion": _paired_completion(scores["baseline"], scores[arm])[1],
+        }
+        for arm in TRANSLATION_ARMS
+    }
+
+
+def _load_translation_test_observations(calibration_file):
+    path = Path(calibration_file)
+    metadata = load_json(path)
+    observed = np.load(path.with_name("source_observed_test.npy"), allow_pickle=False)
+    bandwidth = float(metadata["mmd_bandwidth"])
+    shape = (len(metadata["source_test_indices"]), len(metadata["observed_genes"]))
+    if observed.shape != shape or not np.isfinite(observed).all() or not np.isfinite(bandwidth) or bandwidth <= 0:
+        raise ValueError("Invalid held-out source observations or bandwidth in prepared Translation calibration.")
+    return observed, bandwidth
+
+
+def _translation_observed_diagnostics(source, spots, source_observed, bandwidth, delta):
+    expression = source.target_expression
+    target_observed = expression[spots.tolist()][:, source.observed_mask.to(expression.device)].cpu().numpy()
+    base = fixed_rbf_mmd_squared(source_observed, target_observed, bandwidth=bandwidth)
+    calibrated = (
+        fixed_rbf_mmd_squared(source_observed + delta, target_observed, bandwidth=bandwidth) if delta else base
+    )
+    return {
+        "observed_test_mmd_squared": {
+            "partition": "held_out_source_and_evaluated_held_out_target",
+            "bandwidth": bandwidth, "source_rows": len(source_observed), "target_spots": len(target_observed),
+            "base": base, "calibrated": calibrated, "delta": calibrated - base,
+        },
+        "observed_test_input_outside_model_range_fraction": {
+            "baseline": _outside_model_range_fraction(target_observed),
+            "inverse_translation": _outside_model_range_fraction(target_observed - delta),
+        },
+    }
+
+
 def _path_summary(by_seed: pd.DataFrame) -> dict:
     return {
         column: {"mean": float(by_seed[column].mean()),
@@ -277,7 +349,125 @@ def _path_summary(by_seed: pd.DataFrame) -> dict:
     }
 
 
-def _evaluate_paths(args, source, references, partitions, method, adapter, device):
+@contextmanager
+def _atomic_resume_file(path):
+    stream = NamedTemporaryFile(dir=path.parent, prefix=".spot-resume-pending-", delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+class _SpotResume:
+    """A locked, ordered prefix of fully evaluated spots for one fold."""
+
+    def __init__(self, directory, run_metadata):
+        self.directory = directory
+        self.run_metadata = run_metadata
+
+    def lock(self):
+        from filelock import FileLock
+
+        self.directory.mkdir(parents=True, exist_ok=True)
+        return FileLock(self.directory / ".lock", timeout=0)
+
+    def prepare(self, spots, times, references, endpoint_names, dimensions, num_times):
+        self.endpoint_names = tuple(endpoint_names)
+        self.dimensions = dimensions
+        self.seed_order = [seed for seed in references for _ in range(num_times)]
+        self.paths = [self.directory / f"spot-{i:08d}.npz" for i in range(len(spots))]
+        manifest = {
+            **self.run_metadata, "cache_version": 1, "spots": spots.tolist(), "time_grid": times,
+            "target_seed_order": list(references), "endpoint_names": list(self.endpoint_names),
+            "missing_dimensions": dimensions,
+        }
+        encoded = json.dumps(manifest, sort_keys=True, indent=2, allow_nan=False).encode("utf-8")
+        self.signature = hashlib.sha256(encoded).hexdigest()
+        stored = sorted(self.directory.glob("spot-*.npz"))
+        self.completed = len(stored)
+        if stored != self.paths[:self.completed]:
+            raise ValueError(f"Spot resume files must form an ordered prefix in {self.directory}.")
+        path = self.directory / "manifest.json"
+        if path.exists():
+            previous = load_json(path)
+            if previous != manifest:
+                changed = sorted(key for key in previous.keys() | manifest.keys() if previous.get(key) != manifest.get(key))
+                raise ValueError(f"Spot resume metadata differs in {', '.join(changed)} in {self.directory}.")
+        elif self.completed:
+            raise ValueError(f"Spot resume files in {self.directory} require their manifest.json.")
+        else:
+            with _atomic_resume_file(path) as stream:
+                stream.write(encoded + b"\n")
+        for path in self.directory.glob(".spot-resume-pending-*"):
+            if path.is_file():
+                path.unlink()
+
+    def read(self, position, spot, spot_name):
+        if position >= self.completed:
+            return None
+        path = self.paths[position]
+        with np.load(path, allow_pickle=False) as record:
+            if set(record.files) != {"metadata", *self.endpoint_names}:
+                raise ValueError(f"Unexpected saved endpoint fields in {path}.")
+            metadata = json.loads(record["metadata"].item())
+            endpoints = {name: record[name] for name in self.endpoint_names}
+        rows = metadata["rows"]
+        if (
+            metadata["signature"] != self.signature or metadata["spot_index"] != spot
+            or [row["target_seed"] for row in rows] != self.seed_order
+            or any(row["spot_index"] != spot or row["spot"] != spot_name for row in rows)
+            or any(
+                values.shape != (self.dimensions,) or not np.issubdtype(values.dtype, np.floating)
+                or not np.isfinite(values).all()
+                for values in endpoints.values()
+            )
+        ):
+            raise ValueError(f"Spot resume record {path} does not match the evaluated spot or fold.")
+        return rows, endpoints
+
+    def save(self, position, spot, rows, endpoints):
+        metadata = json.dumps({"signature": self.signature, "spot_index": int(spot), "rows": rows}, allow_nan=False)
+        with _atomic_resume_file(self.paths[position]) as stream:
+            np.savez(stream, metadata=metadata, **endpoints)
+        self.completed += 1
+
+    def clear_endpoints(self):
+        for path in self.paths:
+            path.unlink()
+
+
+def _resume_runtime(method, device):
+    entrypoint = Path(__file__).resolve()
+    root = entrypoint.parent
+    modules = (
+        "Dataloader.py", "calibration_method.py", "flow_path_comparison.py",
+        "gene_attention/model.py", "inference.py", "metric.py", "model.py", "model_original.py",
+        "random_re_masking.py", "snapshot_path.py", "source_flow.py", "source_flow_training.py",
+        "stdiff_protocol.py", "utils.py",
+    )
+    software = environment_snapshot()
+    for name in (("h5py", "torchdiffeq") if method == "source_flow" else ("h5py",)):
+        try:
+            software["packages"][name] = version(name)
+        except PackageNotFoundError:
+            software["packages"][name] = "not-installed"
+    return {
+        "software": software,
+        "device": str(device), "cuda_device": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
+        "torch_threads": torch.get_num_threads(),
+        "torch_float32_matmul_precision": torch.get_float32_matmul_precision(),
+        "thread_environment": {key: os.environ.get(key) for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")},
+        "code_hashes": {"entrypoint": sha256_file(entrypoint), **{name: sha256_file(root / name) for name in modules}},
+    }
+
+
+def _evaluate_paths(args, source, references, partitions, method, adapter, device, *,
+                    translation_diagnostics=False, resume=None, reference_adapter=None):
     dimensions = int(source.missing_mask.sum())
     spots, waves, probes, times = _evaluation_plan(args, np.asarray(partitions[-1]), dimensions)
     if method == "stdiff":
@@ -294,10 +484,23 @@ def _evaluate_paths(args, source, references, partitions, method, adapter, devic
     else:
         inputs = _spot_inputs(args, source, spots)
     missing = source.missing_mask.to(device)
-    rows = []
-    endpoint_base, endpoint_calibrated = [], []
-    endpoint_targets = {seed: [] for seed in references}
-    for spot, condition, noise in tqdm(inputs, total=len(spots), desc=f"Fold {args.fold}", unit="spot", disable=args.no_progress):
+    target_names = {seed: f"target_{seed}" for seed in references}
+    mean_ablations = ("input_only", "output_only")
+    endpoints = {name: [] for name in ("baseline", "calibrated", *target_names.values())}
+    if translation_diagnostics:
+        if adapter is not None and not isinstance(adapter, SharedTranslation):
+            raise ValueError("Endpoint ablations require a shared Translation calibration.")
+        delta = 0.0 if adapter is None else adapter.effective_delta
+        endpoints.update({f"first_{arm}": [] for arm in TRANSLATION_ARMS})
+        endpoints.update({f"mean_{arm}": [] for arm in mean_ablations})
+
+    def evaluation_draws(draws):
+        return draws[args.fit_samples:]
+
+    def endpoint_mean(draws):
+        return evaluation_draws(draws).mean(axis=0, dtype=np.float64)
+
+    def evaluate_spot(spot, condition, noise):
         if method == "stdiff":
             def sample(model, calibration=None):
                 path = _stdiff_snapshots(args, model, scheduler, condition, source, spot, steps, device, calibration)
@@ -314,42 +517,105 @@ def _evaluate_paths(args, source, references, partitions, method, adapter, devic
 
             compare = _flow_time_scores
 
-        def endpoint_mean(draws):
-            return draws[args.fit_samples:].mean(axis=0, dtype=np.float64)
-
-        base, draws = sample(source.sampler)
-        endpoint_base.append(endpoint_mean(draws))
+        base, base_draws = sample(source.sampler)
+        predictions = {"baseline": endpoint_mean(base_draws)}
         if adapter is None:
-            calibrated = base
+            calibrated, calibrated_draws = base, base_draws
         else:
-            calibrated, draws = sample(source.sampler, adapter)
-        endpoint_calibrated.append(endpoint_mean(draws))
+            calibrated, calibrated_draws = sample(source.sampler, adapter)
+        predictions["calibrated"] = endpoint_mean(calibrated_draws)
+        if translation_diagnostics:
+            arms = _translation_endpoint_arms(evaluation_draws(base_draws), evaluation_draws(calibrated_draws), delta)
+            for arm, draws in arms.items():
+                predictions[f"first_{arm}"] = draws[0].copy()
+                if arm in mean_ablations:
+                    predictions[f"mean_{arm}"] = draws.mean(axis=0, dtype=np.float64)
+        spot_rows = []
         for seed, sampler in references.items():
-            target, draws = sample(sampler)
-            endpoint_targets[seed].append(endpoint_mean(draws))
+            target, draws = sample(sampler, reference_adapter)
+            predictions[target_names[seed]] = endpoint_mean(draws)
             for row in compare(args, base, calibrated, target, times, waves, probes):
                 for column in ("L_path_base", "L_path_calibrated", "G_dyn"):
                     row[f"{column}_per_gene"] = row[column] / dimensions
-                rows.append({"target_seed": seed, "spot_index": int(spot), "spot": source.spot_names[spot], **row})
+                spot_rows.append({"target_seed": seed, "spot_index": int(spot), "spot": source.spot_names[spot], **row})
+        return spot_rows, predictions
+
+    if resume is not None:
+        resume.prepare(spots, times, references, endpoints, dimensions, args.num_times)
+        if resume.completed:
+            print(f"Fold {args.fold}: resuming with {resume.completed} of {len(spots)} committed spots.")
+    rows = []
+    progress = tqdm(inputs, total=len(spots), desc=f"Fold {args.fold}", unit="spot", disable=args.no_progress)
+    for position, (spot, condition, noise) in enumerate(progress):
+        # Advancing inputs also replays the original Flow noise stream for cached spots.
+        saved = None if resume is None else resume.read(position, int(spot), source.spot_names[spot])
+        if saved is None:
+            spot_rows, predictions = evaluate_spot(spot, condition, noise)
+            if resume is not None:
+                resume.save(position, spot, spot_rows, predictions)
+        else:
+            spot_rows, predictions = saved
+        rows.extend(spot_rows)
+        for name, values in endpoints.items():
+            values.append(predictions[name])
     detail = pd.DataFrame(rows)
     if not np.isfinite(detail[list(RISK_COLUMNS)]).all().all():
         raise FloatingPointError("Nonfinite path risks or weak residuals.")
     # Time weights integrate one conditional path. Every selected spot has equal weight.
     weighted = detail[list(RISK_COLUMNS)].multiply(detail["time_weight"], axis=0)
     by_seed = weighted.groupby(detail["target_seed"]).sum().divide(len(spots))
-    truth = unit_expression(source.target_expression[spots.tolist()][:, missing].cpu().numpy())
+    raw_truth = source.target_expression[spots.tolist()][:, missing].cpu().numpy()
+    truth = unit_expression(raw_truth)
     genes = np.asarray(source.genes)[source.missing_mask.numpy()].tolist()
-    base_scores = _endpoint_scores(truth, endpoint_base, genes)
-    calibrated_scores = _endpoint_scores(truth, endpoint_calibrated, genes)
+    base_scores = _endpoint_scores(truth, endpoints["baseline"], genes)
+    calibrated_scores = _endpoint_scores(truth, endpoints["calibrated"], genes)
     gene_scores, completion = _paired_completion(base_scores, calibrated_scores)
     target_scores = pd.concat([
-        _endpoint_scores(truth, values, genes).assign(target_seed=seed).reset_index()
-        for seed, values in endpoint_targets.items()
+        _endpoint_scores(truth, endpoints[name], genes).assign(target_seed=seed).reset_index()
+        for seed, name in target_names.items()
     ], ignore_index=True)
-    return spots, times, detail, by_seed, gene_scores, completion, target_scores
+    diagnostics = None
+    if translation_diagnostics:
+        first_endpoints = {arm: endpoints[f"first_{arm}"] for arm in TRANSLATION_ARMS}
+        mean_endpoints = {
+            "baseline": endpoints["baseline"], "full_translation": endpoints["calibrated"],
+            **{arm: endpoints[f"mean_{arm}"] for arm in mean_ablations},
+        }
+        diagnostics = {
+            "selected_delta": delta,
+            "first_evaluation_draw_index": args.fit_samples,
+            "preclip_model_range_tolerance": PRECLIP_TOLERANCE,
+            "by_k": [
+                {"k": 1, "arms": _translation_completion(truth, genes, first_endpoints)},
+                {"k": args.evaluation_samples, "arms": _translation_completion(
+                    truth, genes, mean_endpoints, {"baseline": base_scores, "full_translation": calibrated_scores},
+                )},
+            ],
+        }
+        if reference_adapter is not None:
+            # Synthetic shifts may leave [-1, 1]. Preserve the unbounded error as well.
+            diagnostics["truth_outside_fraction"] = _outside_model_range_fraction(raw_truth)
+            diagnostics["preclip_model_mse"] = {
+                name: float(np.mean((np.stack(endpoints[name]) - raw_truth) ** 2))
+                for name in ("baseline", "calibrated")
+            }
+    return spots, times, detail, by_seed, gene_scores, completion, target_scores, diagnostics
 
 
-def evaluate(args):
+@contextmanager
+def _fold_report_directory(destination, resumable):
+    if not resumable:
+        yield destination
+        return
+    with TemporaryDirectory(dir=destination.parent, prefix=".experiment-b-report-") as temporary:
+        staged = Path(temporary) / "report"
+        staged.mkdir()
+        yield staged
+        destination.rmdir()
+        staged.rename(destination)
+
+
+def load_evaluation(args):
     source_dir, _ = _paired_run_dirs(args)
     experiment = load_json(source_dir / "experiment.json")
     info = load_json(source_dir / "data_info.json")
@@ -360,44 +626,106 @@ def evaluate(args):
     source, references, target_runs, partitions = _load_references(args, method, experiment, info, device)
     if method == "stdiff" and args.num_times > source.checkpoint["training_settings"]["diffusion_steps"]:
         raise ValueError("The stDiff snapshot interval count cannot exceed its reverse-step count.")
+    return source, references, target_runs, partitions
+
+
+def evaluate(args, *, loaded=None, reference_adapter=None):
+    source, references, target_runs, partitions = loaded if loaded is not None else load_evaluation(args)
+    source_dir, _ = _paired_run_dirs(args)
+    experiment = load_json(source_dir / "experiment.json")
+    info = load_json(source_dir / "data_info.json")
+    method = experiment["method"]
+    device = source.target_expression.device
     calibration, calibration_report = (None, None)
+    translation_diagnostics = getattr(args, "translation_diagnostics", False)
     if args.calibration_dir:
         calibration, calibration_report = _selected_calibration(args, source, partitions)
+        if translation_diagnostics:
+            source_observed, bandwidth = _load_translation_test_observations(calibration_report["file"])
     if args.check_only:
         print(f"Fold {args.fold}: {method}, target seeds {sorted(references)}, {len(partitions[-1])} held-out ST spots.")
         return
-    destination = ensure_output_dir(args.output_dir)
-    spots, times, detail, by_seed, gene_scores, completion, target_scores = _evaluate_paths(
-        args, source, references, partitions, method, calibration, device,
-    )
-    detail.to_csv(destination / "path_by_spot_time.csv", index=False)
-    by_seed.to_csv(destination / "path_by_seed.csv")
-    gene_scores.to_csv(destination / "gene_metrics.csv")
-    target_scores.to_csv(destination / "target_gene_metrics.csv", index=False)
+    destination = Path(args.output_dir).expanduser().resolve()
+    cache_dir_arg = getattr(args, "resume_spots", None)
+    cache_dir = Path(cache_dir_arg).expanduser().resolve() if cache_dir_arg is not None else None
+    if cache_dir is not None and (cache_dir.is_relative_to(destination) or destination.is_relative_to(cache_dir)):
+        raise ValueError("--resume-spots and --output-dir must be separate directories.")
+    ensure_output_dir(destination)
     settings = {key: getattr(args, key) for key in (
         "max_spots", "num_times", "fit_samples", "evaluation_samples", "batch_size", "rff_features", "ridge", "seed", "allow_failed_performance",
     )}
+    if getattr(args, "translation_alpha", 1.0) != 1:
+        settings["translation_alpha"] = args.translation_alpha
+    if reference_adapter is not None:
+        settings["controlled_shift"] = reference_adapter.description
     settings["diffusion_steps" if method == "stdiff" else "ode_steps"] = (
         source.checkpoint["training_settings"]["diffusion_steps"] if method == "stdiff" else args.ode_steps
     )
-    summary = {
+    report_header = {
         "protocol_version": 1, "method": method, "dataset": experiment["dataset"], "fold": args.fold,
         "split_seed": experiment["settings"]["split_seed"], "source_run_dir": str(source_dir),
         "source_checkpoint_sha256": sha256_file(source_dir / "checkpoints" / f"fold_{args.fold:02d}.pt"),
         "data_hashes": {key: info[key] for key in ("sc_sha256", "spatial_sha256")},
-        "genes": info["genes"], "missing_genes": gene_scores.index.tolist(), "settings": settings,
-        "target_spot_protocol": TARGET_HELD_OUT_SPOTS,
-        "target_split": dict(zip(("train", "validation", "test"), partitions)),
-        "evaluated_spot_indices": spots.tolist(), "target_runs": target_runs, "calibration": calibration_report,
-        "path_estimator": "ode_galerkin_midpoint" if method == "source_flow" else "snapshot_interval_galerkin",
-        "model_config": source.checkpoint["model_config"],
-        "flow_mode": source_flow_mode(source.checkpoint["model_config"]) if method == "source_flow" else None,
-        "time_grid": times, "endpoint_scale": "unit_expression_of_evaluation_draw_mean",
-        "path_by_seed": by_seed.reset_index().to_dict("records"),
-        "path_across_target_seeds": _path_summary(by_seed),
-        "paired_completion": completion,
     }
-    save_json(summary, destination / "summary.json")
+    target_split = dict(zip(("train", "validation", "test"), partitions))
+    resume = None
+    if cache_dir is not None:
+        roots = (source_dir, *(Path(item["run_dir"]) for item in target_runs))
+        resume = _SpotResume(cache_dir, {
+            **report_header, "settings": settings, "output_dir": str(destination),
+            "target_spot_protocol": TARGET_HELD_OUT_SPOTS, "target_split": target_split,
+            "target_runs": target_runs, "calibration": calibration_report,
+            "translation_diagnostics": translation_diagnostics,
+            "source_observed_test_sha256": (
+                sha256_file(Path(calibration_report["file"]).with_name("source_observed_test.npy"))
+                if translation_diagnostics else None
+            ),
+            "run_metadata_hashes": {
+                str(root): {name: sha256_file(root / name) for name in ("experiment.json", "data_info.json", "gene_folds.json")}
+                for root in roots
+            },
+            **_resume_runtime(method, device),
+        })
+
+    with (resume.lock() if resume is not None else nullcontext()):
+        spots, times, detail, by_seed, gene_scores, completion, target_scores, diagnostics = _evaluate_paths(
+            args, source, references, partitions, method, calibration, device,
+            translation_diagnostics=translation_diagnostics, resume=resume, reference_adapter=reference_adapter,
+        )
+        summary = {
+            **report_header, "genes": info["genes"], "missing_genes": gene_scores.index.tolist(), "settings": settings,
+            "target_spot_protocol": TARGET_HELD_OUT_SPOTS,
+            "target_split": target_split,
+            "evaluated_spot_indices": spots.tolist(), "target_runs": target_runs, "calibration": calibration_report,
+            "path_estimator": "ode_galerkin_midpoint" if method == "source_flow" else "snapshot_interval_galerkin",
+            "model_config": source.checkpoint["model_config"],
+            "flow_mode": source_flow_mode(source.checkpoint["model_config"]) if method == "source_flow" else None,
+            "time_grid": times, "endpoint_scale": "unit_expression_of_evaluation_draw_mean",
+            "path_by_seed": by_seed.reset_index().to_dict("records"),
+            "path_across_target_seeds": _path_summary(by_seed),
+            "paired_completion": completion,
+        }
+        if diagnostics is not None:
+            applied = diagnostics["selected_delta"]
+            diagnostics = {
+                "method": method, "dataset": experiment["dataset"], "fold": args.fold,
+                "endpoint_scale": summary["endpoint_scale"],
+                **diagnostics,
+                **_translation_observed_diagnostics(source, spots, source_observed, bandwidth, applied),
+            }
+            if "translation_alpha" in settings:
+                diagnostics.update(selected_delta=calibration_report["selected_delta"],
+                                   translation_alpha=args.translation_alpha, applied_delta=applied)
+        with _fold_report_directory(destination, resume is not None) as report_dir:
+            detail.to_csv(report_dir / "path_by_spot_time.csv", index=False)
+            by_seed.to_csv(report_dir / "path_by_seed.csv")
+            gene_scores.to_csv(report_dir / "gene_metrics.csv")
+            target_scores.to_csv(report_dir / "target_gene_metrics.csv", index=False)
+            if diagnostics is not None:
+                save_json(diagnostics, report_dir / "translation_diagnostics.json")
+            save_json(summary, report_dir / "summary.json")
+        if resume is not None:
+            resume.clear_endpoints()
     print(destination / "summary.json")
 
 
@@ -448,20 +776,10 @@ def summarize(fold_dirs, output_dir):
     print(destination / "summary.json")
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
-    run = commands.add_parser("evaluate", help="Preflight or evaluate one missing-gene fold.")
+def add_sampling_arguments(run):
     run.add_argument("--source-run-dir", required=True)
     run.add_argument("--target-run-dir", action="append", required=True, help="Repeat for distinct target training seeds.")
-    run.add_argument("--calibration-dir", help="Prepared held-out calibration for this gene fold.")
-    run.add_argument("--calibration-method", choices=CALIBRATION_METHODS, default="translation")
-    run.add_argument("--output-dir")
-    run.add_argument("--sc-path")
-    run.add_argument("--spatial-path")
     run.add_argument("--device")
-    run.add_argument("--check-only", action="store_true")
-    run.add_argument("--fold", type=int, default=1)
     run.add_argument("--max-spots", type=int, default=0, help="0: all held-out ST spots.")
     run.add_argument("--num-times", type=int, default=5, help="ODE time points or stochastic-chain snapshot intervals.")
     run.add_argument("--fit-samples", type=int, default=128)
@@ -473,6 +791,34 @@ def main(argv=None):
     run.add_argument("--seed", type=int, default=1202, help="Evaluation sampling seed.")
     run.add_argument("--allow-failed-performance", action="store_true", help="Diagnostic Flow only: bypass its validation quality gate.")
     run.add_argument("--no-progress", action="store_true")
+
+
+def validate_sampling_arguments(run, args):
+    if (
+        min(args.fold, args.num_times, args.batch_size, args.ode_steps) < 1
+        or min(args.fit_samples, args.evaluation_samples) < 2
+        or min(args.max_spots, args.rff_features, args.seed) < 0
+        or not np.isfinite(args.ridge) or args.ridge <= 0
+    ):
+        run.error("Invalid fold, sampling grid, draw counts, seed, batch size or ridge.")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("evaluate", help="Preflight or evaluate one missing-gene fold.")
+    add_sampling_arguments(run)
+    run.add_argument("--calibration-dir", help="Prepared held-out calibration for this gene fold.")
+    run.add_argument("--calibration-method", choices=CALIBRATION_METHODS, default="translation")
+    run.add_argument("--translation-alpha", "--alpha", type=float, default=1.0)
+    run.add_argument("--translation-diagnostics", action="store_true",
+                     help="Score four paired Translation endpoint arms at K=1 and full K using the same draws.")
+    run.add_argument("--resume-spots", metavar="DIR", help="Save and resume committed spots in a separate directory.")
+    run.add_argument("--output-dir")
+    run.add_argument("--sc-path")
+    run.add_argument("--spatial-path")
+    run.add_argument("--check-only", action="store_true")
+    run.add_argument("--fold", type=int, default=1)
     aggregate = commands.add_parser("summarize", help="Aggregate all five folds with equal weights.")
     aggregate.add_argument("--fold-dir", action="append", required=True)
     aggregate.add_argument("--output-dir", required=True)
@@ -482,13 +828,11 @@ def main(argv=None):
         return
     if not args.check_only and not (args.calibration_dir and args.output_dir):
         run.error("Evaluation requires --calibration-dir and --output-dir.")
-    if (
-        min(args.fold, args.num_times, args.batch_size, args.ode_steps) < 1
-        or min(args.fit_samples, args.evaluation_samples) < 2
-        or min(args.max_spots, args.rff_features, args.seed) < 0
-        or not np.isfinite(args.ridge) or args.ridge <= 0
-    ):
-        run.error("Invalid fold, sampling grid, draw counts, seed, batch size or ridge.")
+    if args.translation_diagnostics and args.calibration_method != "translation":
+        run.error("--translation-diagnostics requires --calibration-method translation.")
+    if args.translation_alpha != 1 and (not args.calibration_dir or args.calibration_method != "translation"):
+        run.error("--translation-alpha requires a prepared Translation calibration.")
+    validate_sampling_arguments(run, args)
     evaluate(args)
 
 

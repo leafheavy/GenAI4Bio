@@ -52,17 +52,29 @@ class ObservedCalibrationAdapter(CalibrationAdapter, Protocol):
 @dataclass(frozen=True)
 class SharedTranslation:
     delta: float
+    alpha: float = 1.0
+
+    def __post_init__(self):
+        if self.alpha < 0 or not math.isfinite(self.effective_delta):
+            raise ValueError("Translation requires nonnegative finite alpha and a finite applied shift.")
+
+    @property
+    def effective_delta(self) -> float:
+        return self.alpha * self.delta
 
     def forward_condition(self, source_observed: ExpressionArray) -> ExpressionArray:
-        return source_observed + self.delta
+        return source_observed + self.effective_delta
+
+    def forward_missing(self, source_missing: ExpressionArray) -> ExpressionArray:
+        return source_missing + self.effective_delta
 
     def inverse_condition(self, target_observed: torch.Tensor) -> torch.Tensor:
-        return target_observed - self.delta
+        return target_observed - self.effective_delta
 
     def push_forward(
         self, source_state: torch.Tensor, source_velocity: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return source_state + self.delta, source_velocity
+        return source_state + self.effective_delta, source_velocity
 
 
 @dataclass(frozen=True)
@@ -450,6 +462,22 @@ class SplineCalibrationMethod:
 
 
 DEFAULT_CALIBRATION_METHOD = "translation"
+
+
+def read_selected_calibration(definition, metadata, alpha: float = 1.0):
+    """Scale only the frozen Translation, never its fit or validation candidates."""
+    adapter, parameters = definition.read_selected(metadata)
+    if alpha == 1.0:
+        return adapter, parameters
+    if definition.adapter is not SharedTranslation:
+        raise ValueError("Only Translation supports a non-default alpha.")
+    translation = SharedTranslation(parameters["selected_delta"], alpha)
+    applied = translation.effective_delta
+    return (translation if applied else None), {
+        **parameters, "translation_alpha": alpha, "applied_delta": applied,
+    }
+
+
 CALIBRATION_METHODS = {
     "translation": CalibrationMethod(
         "shared_translation_v1", "delta", SharedTranslation, fit_override=_fit_delta,
@@ -552,7 +580,7 @@ def load_calibration_artifact(
 def validate_calibration_context(
     metadata: Mapping[str, object], *, data_info: Mapping[str, object], fold: int,
     observed_genes: Sequence[str], preprocessing: str, target_spot_protocol: str,
-    test_indices: np.ndarray,
+    test_indices: np.ndarray, condition_shift: float | None = None,
 ) -> None:
     expected = {
         "fold": fold,
@@ -564,6 +592,8 @@ def validate_calibration_context(
         "target_test_indices": np.sort(test_indices).tolist(),
     }
     mismatches = [key for key, value in expected.items() if metadata.get(key) != value]
+    if metadata.get("condition_shift") != condition_shift:
+        mismatches.append("condition_shift")
     if mismatches:
         raise ValueError(f"Prepared calibration differs from evaluation in {', '.join(mismatches)}.")
 
