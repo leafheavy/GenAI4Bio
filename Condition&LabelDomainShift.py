@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import pandas as pd
@@ -78,6 +79,41 @@ def shift_target(source, case):
     return replace(source, target_expression=x + offsets), ReferenceShift(case, a, b, offsets)
 
 
+class _FoldSamples:
+    """One fold, fixed noise stream. Cache draws only, never labels, losses or scores."""
+
+    def __init__(self, directory, observed):
+        self.directory = Path(directory)
+        self.observed = observed
+
+    def for_shift(self, shift):
+        # Keep the observed inverse transform identical, including float32 rounding.
+        neutral = replace(shift, b=0.0, offsets=shift.offsets.masked_fill(~self.observed, 0))
+
+        def sample(spot, model, calibration, generate):
+            target = calibration is shift
+            transform = neutral if target else calibration
+            key = "target" if target else "base" if transform is None else transform.effective_delta
+            file = self.directory / f"{shift.a}_{spot}_{id(model)}_{key}.npz"
+            if file.exists():
+                with np.load(file, allow_pickle=False) as data:
+                    states, draws = data["states"], data["draws"]
+                    velocity = data["velocity"] if "velocity" in data else None
+            else:
+                path, draws = generate(model, transform)
+                states, velocity = path if isinstance(path, tuple) else (path, None)
+                extra = {} if velocity is None else {"velocity": velocity}
+                np.savez(file, states=states, draws=draws, **extra)
+
+            if target and shift.b:
+                # Flow shifts float32 samples before promoting states to float64.
+                states = shift.forward_missing(states.astype(draws.dtype, copy=False)).astype(states.dtype, copy=False)
+                draws = shift.forward_missing(draws)
+            return (states if velocity is None else (states, velocity)), draws
+
+        return sample
+
+
 def evaluate_grid(args):
     split = Path(args.split_dir)
     manifest = load_json(split / "split.json")
@@ -85,48 +121,22 @@ def evaluate_grid(args):
     for name, path in (("source", args.sc_path), ("target", args.spatial_path)):
         if sha256_file(path) != manifest[name]["sha256"]:
             raise ValueError(f"{name} data differ from the controlled SC split.")
-    root = ensure_output_dir(args.output_dir)
-    save_json(manifest, root / "split.json")
+    root = Path(args.output_dir).expanduser().resolve()
+    plan = dict(split=manifest, folds=list(args.folds), cases=list(args.cases), alpha=list(args.alpha),
+                fit_seed=args.fit_seed, max_fit_rows=args.max_fit_rows)
+    if (root / "grid.json").exists():
+        if load_json(root / "grid.json") != plan:
+            raise ValueError("Controlled split or grid changed. Use a new output directory.")
+    else:
+        ensure_output_dir(root)
+        save_json(manifest, root / "split.json")
+        save_json(plan, root / "grid.json")
     rows = []
     for fold in args.folds:
         run = argparse.Namespace(**vars(args))
         run.fold = fold
-        source, references, runs, partitions = paired.load_evaluation(run)
-        if source.checkpoint["method"] == "source_flow" and (
-            source_flow_mode(source.checkpoint["model_config"]) != MISSING_ONLY_FLOW
-        ):
-            raise ValueError("Use missing-only Flow for the controlled comparison.")
-        # Only two observed worlds. Hold the fit, validation choice and kernel
-        # fixed across label shifts and strengths within each world.
-        fits = {}
-        for case in args.cases:
-            shifted, reference = shift_target(source, case)
-            a = reference.a
-            if a not in fits:
-                fit = argparse.Namespace(**vars(run))
-                fit.target_run_dir = run.target_run_dir[0]
-                fit.output_dir = root / "fits" / f"fold{fold}" / f"a{a}"
-                fit.seed = args.fit_seed
-                fits[a] = prepare(fit, condition_shift=a)
-            run.calibration_dir, run.condition_shift = fits[a], a
-            for alpha in args.alpha:
-                run.translation_alpha = alpha
-                out = root / case / f"alpha{alpha}" / f"fold{fold}"
-                run.output_dir = out
-                paired.evaluate(run, loaded=(shifted, references, runs, partitions), reference_adapter=reference)
-                result = load_json(out / "summary.json")
-                diag = load_json(out / "translation_diagnostics.json")
-                mmd = diag["observed_test_mmd_squared"]
-                delta = result["calibration"]["selected_delta"]
-                rows.append({
-                    **reference.description, "fold": fold, "alpha": alpha,
-                    "selected_delta": delta, "applied_delta": alpha * delta,
-                    "MMD2_base": mmd["base"], "MMD2_calibrated": mmd["calibrated"],
-                    **{k: v["mean"] for k, v in result["path_across_target_seeds"].items()},
-                    **{f"delta_{k}": v["delta"] for k, v in result["paired_completion"].items()},
-                    **{f"preclip_MSE_{k}": v for k, v in diag["preclip_model_mse"].items()},
-                })
-        del source, shifted, references
+        with TemporaryDirectory(dir=root, prefix=f".draws-fold{fold}-") as directory:
+            rows.extend(_evaluate_fold(run, root, directory))
     table = pd.DataFrame(rows)
     table.to_csv(root / "by_fold.csv", index=False)
     if len(args.folds) == 5:
@@ -137,6 +147,51 @@ def evaluate_grid(args):
         # Equal weights. Do not silently average a metric over fewer than five folds.
         means = table.drop(columns="fold").groupby(["case", "a", "b", "reference", "alpha"], sort=False)
         means.agg(lambda s: s.mean(skipna=False)).to_csv(root / "five_fold.csv")
+
+
+def _evaluate_fold(run, root, directory):
+    fold = run.fold
+    source, references, runs, partitions = paired.load_evaluation(run)
+    if source.checkpoint["method"] == "source_flow" and (
+        source_flow_mode(source.checkpoint["model_config"]) != MISSING_ONLY_FLOW
+    ):
+        raise ValueError("Use missing-only Flow for the controlled comparison.")
+    cache = _FoldSamples(directory, source.observed_mask.to(source.target_expression.device))
+    for case in run.cases:
+        shifted, reference = shift_target(source, case)
+        sample_cache = None if run.no_reuse else cache.for_shift(reference)
+        a = reference.a
+        run.calibration_dir = root / "fits" / f"fold{fold}" / f"a{a}"
+        run.condition_shift = a
+        if not (run.calibration_dir / "calibration.json").is_file():
+            fit = argparse.Namespace(**vars(run))
+            fit.target_run_dir = run.target_run_dir[0]
+            fit.output_dir = run.calibration_dir
+            fit.seed = run.fit_seed
+            prepare(fit, condition_shift=a)
+        for alpha in run.alpha:
+            run.translation_alpha = alpha
+            out = root / case / f"alpha{alpha}" / f"fold{fold}"
+            run.output_dir = out
+            run.resume_spots = root / "resume" / case / f"alpha{alpha}" / f"fold{fold}"
+            paired.evaluate(run, loaded=(shifted, references, runs, partitions),
+                            reference_adapter=reference, sample_cache=sample_cache)
+            yield _fold_row(out, reference, fold, alpha)
+
+
+def _fold_row(out, reference, fold, alpha):
+    result = load_json(out / "summary.json")
+    diag = load_json(out / "translation_diagnostics.json")
+    mmd = diag["observed_test_mmd_squared"]
+    delta = result["calibration"]["selected_delta"]
+    return {
+        **reference.description, "fold": fold, "alpha": alpha,
+        "selected_delta": delta, "applied_delta": alpha * delta,
+        "MMD2_base": mmd["base"], "MMD2_calibrated": mmd["calibrated"],
+        **{k: v["mean"] for k, v in result["path_across_target_seeds"].items()},
+        **{f"delta_{k}": v["delta"] for k, v in result["paired_completion"].items()},
+        **{f"preclip_MSE_{k}": v for k, v in diag["preclip_model_mse"].items()},
+    }
 
 
 def main(argv=None):
@@ -151,6 +206,7 @@ def main(argv=None):
     paired.add_sampling_arguments(run)
     run.set_defaults(check_only=False, calibration_method="translation", translation_diagnostics=True)
     run.add_argument("--split-dir", required=True)
+    run.add_argument("--no-reuse", action="store_true", help="Regenerate all paths to check numerical equivalence.")
     run.add_argument("--output-dir", required=True)
     run.add_argument("--folds", "--fold", type=int, nargs="+", choices=range(1, 6), default=range(1, 6))
     run.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))

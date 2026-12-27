@@ -1,6 +1,7 @@
 """Small algebraic checks independent of training data and GPU availability."""
 
 from importlib import import_module
+from tempfile import TemporaryDirectory
 import unittest
 
 import numpy as np
@@ -13,6 +14,43 @@ controlled = import_module("Condition&LabelDomainShift")
 
 
 class ConditionLabelShiftTests(unittest.TestCase):
+    def test_reuse_preserves_float32_label_transport_and_separates_models(self):
+        observed = torch.tensor([True, False])
+        raw = np.array([0.125, -0.33333], dtype=np.float32).reshape(2, 1)
+        source, target = object(), object()
+        calls = []
+
+        def generate(model, transform):
+            calls.append((model, transform))
+            states = raw if transform is None else transform.forward_missing(raw)
+            path = states[None]
+            if flow:
+                path = (path.astype(np.float64), np.ones_like(path, dtype=np.float64))
+            return path, states
+
+        for flow in (True, False):
+            calls.clear()
+            with TemporaryDirectory() as directory:
+                cache = controlled._FoldSamples(directory, observed)
+                for case, (a, b) in controlled.CASES.items():
+                    shift = controlled.ReferenceShift(case, a, b, torch.tensor([a, b]))
+                    sample = cache.for_shift(shift)
+                    for model, transform, offset in (
+                        (source, None, 0), (source, SharedTranslation(.1), .1),
+                        (source, SharedTranslation(.1, .5), .05), (target, shift, b),
+                    ):
+                        path, draws = sample(3, model, transform, generate)
+                        expected = raw + offset
+                        np.testing.assert_array_equal(draws, expected)
+                        if flow:
+                            path, velocity = path
+                            np.testing.assert_array_equal(velocity, np.ones_like(path))
+                            self.assertEqual(path.dtype, np.float64)
+                        np.testing.assert_array_equal(path, expected[None])
+                self.assertEqual(len(calls), 2 * 4)
+                sample(4, source, None, generate)
+                self.assertEqual(len(calls), 9)
+
     def test_alpha_scales_both_sides_of_a_frozen_translation(self):
         method = CALIBRATION_METHODS["translation"]
         metadata = {"selected_delta": -0.25}

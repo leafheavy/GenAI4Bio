@@ -1,18 +1,26 @@
 # Experiment B · 固定概率路径的配对动力学风险
 
-实验对应 [实用性修正 §4](../261117-理论框架-实用性修正.md) 式（P.5）—（P.7）。沿用已经训练的 gene-attention stDiff 和 row-separable CFM 源权重。每个目标训练 seed 单独训练一套 ST 监督参考，完整表达用于 60% 训练 spots，20% 验证 spots 用于验证，最后 20% 测试 spots 用于路径、补全评分。每个 gene fold 的缺失基因集合与源权重完全一致。已有相同协议的 target 权重和观测校准文件也可直接复用。
+实验对应 [实用性修正 §4](../261117-理论框架-实用性修正.md) 式（P.5）—（P.7）。每个目标训练 seed 单独训练一套 ST 监督参考，完整表达用于 60% 训练 spots，20% 验证 spots 用于验证，最后 20% 测试 spots 用于路径、补全评分。每个 gene fold 的缺失基因集合与源模型完全一致。
 
-当前正式的 `all_spots` 目标训练与观测校准文件需要重新准备为 `random_60_20_20` 协议。以下命令将目标权重、校准和评估写入独立的 Experiment B 目录，可继续按照原主线使用已有源权重及正式结果。
+本轮按新协议从头训练源模型和目标参考，使用全新目录，不恢复任何旧权重。目标训练和校准使用 `random_60_20_20` 划分。每个条件取 16 条轨迹拟合、另 16 条评价。单条轨迹只用于终点对照。轨迹数改变会影响估计方差，历史的 128+128 折不能混入本轮。
+
+| stDiff 训练和反向采样步数 | Flow 评价 RK4 步数 | 用途 |
+|---:|---:|---|
+| 1500 | 375 | 当前默认 |
+| 900 | 225 | 可选缩步验证 |
+| 600 | 150 | 可选缩步验证 |
+
+对照时固定训练轮数、划分、架构、种子、校准和测试点。stDiff 在源训练时设置 `training.py --steps T --epochs 900`，目标从本轮源目录读取配置并独立初始化。Flow 在评价时设置 `--ode-steps`，每步 RK4 求值四次，另有 8 次速度读出。对齐的是积分预算。各档都要单独报告路径风险和终点指标，缩步会改变研究的生成过程。
 
 ## 1. 初始化
 
-在服务器或本地 Bash 终端中激活原项目 Python 环境，进入 `MyCode`。选择模型家族和真实的已训练源运行目录。以下以 Flow 为例，stDiff 的目录从 [最小主线使用手册](最小主线使用手册.md) 第 7.1 节选择。
+在服务器或本地 Bash 终端中激活原项目 Python 环境，进入 `MyCode`。先用原训练入口在新目录训练源模型。将以下示例路径指向本轮新训练的源模型，每个预算单独设目录。
 
 ```bash
 METHOD=source_flow
-SOURCE_RUN=./results/source_flow/dataset2_seed0_missing-only
+SOURCE_RUN=./results/fresh_1500/dataset2_flow_missing_only
 # METHOD=stdiff
-# SOURCE_RUN=./results/stdiff/dataset16_gene_b128_seed0
+# SOURCE_RUN=./results/fresh_1500/dataset2_stdiff
 DEVICE=cuda:0
 MODEL_SEEDS=(1212 1213 1214)
 FOLDS=(1 2 3 4 5)
@@ -33,7 +41,7 @@ SPLIT_SEED=${INFO[1]}
 DATA_ARGS=(--sc-path "${INFO[2]}" --spatial-path "${INFO[3]}")
 # 数据迁移后，可修改 DATA_ARGS 指向内容相同的新位置，入口会验证文件 SHA-256。
 
-ROOT="./results/experiment_b/${DATASET}_${METHOD}_seed${SPLIT_SEED}"
+ROOT="./results/experiment_b/fresh_1500/${DATASET}_${METHOD}_seed${SPLIT_SEED}"
 TARGET_RUNS=()
 TARGET_ARGS=()
 for model_seed in "${MODEL_SEEDS[@]}"; do
@@ -42,8 +50,8 @@ for model_seed in "${MODEL_SEEDS[@]}"; do
   TARGET_ARGS+=(--target-run-dir "$run")
 done
 
-EVAL_ARGS=(--num-times 8 --fit-samples 128 --evaluation-samples 128
-  --rff-features 32 --ridge 1e-4 --ode-steps 20 --batch-size 16 --max-spots 0 --seed 1202)
+EVAL_ARGS=(--num-times 8 --fit-samples 16 --evaluation-samples 16
+  --rff-features 32 --ridge 1e-4 --ode-steps 375 --batch-size 32 --max-spots 0 --seed 1202)
 TRAIN_EXTRA=()
 DIAGNOSTIC=()
 ```
@@ -108,7 +116,7 @@ for i in "${!MODEL_SEEDS[@]}"; do
 done
 ```
 
-已有兼容权重时，仅需把 `TARGET_RUNS` 和 `TARGET_ARGS` 指向对应的旧目录。Flow 预检默认验证 source/target 的验证性能门槛。stDiff 老版源权重仍由其 `experiment.json` 提供预处理及末轮训练记录。
+Flow 预检默认验证 source/target 的验证性能门槛。重新执行评价时，程序核对本轮权重、数据、划分、校准、采样设置和报告文件哈希，匹配才跳过完整折。需要折内续评时给每折单独指定 `--resume-spots DIR`。
 
 ## 3. 逐折预检、准备观测校准并评估
 
@@ -136,7 +144,7 @@ CAL_METHOD=translation
 )
 ```
 
-`--check-only` 在 CPU 上检查输入、模型配置、fold、所有目标 seed 的训练协议和不相交的 60/20/20 划分。正式评估还核对校准文件中完整的相同 ST 划分、观测基因与数据哈希。已准备兼容校准文件时可跳过拟合步骤。单次评估保存一个 fold，输出目录应为空。
+`--check-only` 在 CPU 上检查输入、模型配置、fold、所有目标 seed 的训练协议和不相交的 60/20/20 划分。正式评估还核对校准文件中完整的相同 ST 划分、观测基因与数据哈希。已准备兼容校准文件时可跳过拟合步骤。单次评估保存一个 fold，首次运行选空目录，重复评价同一折可沿用原目录。
 
 ## 4. 五折汇总
 
@@ -182,7 +190,7 @@ python experiment_b.py summarize "${FOLD_DIR_ARGS[@]}" --output-dir "$ROOT/summa
 | `output_only` | $X(c)+\delta$ |
 | `full_translation` | $X(c-\delta)+\delta$ |
 
-`by_k` 中 `k=1` 取每个 spot 的第一条评价 draw，其零基索引为 `fit_samples`。另一项的 `k` 为 `evaluation_samples`，使用全部评价 draws 的均值。两项都在取终点后转回 `[0,1]` 并裁剪，保持当前实验的 ODE 步数、stDiff 反向链和测试划分。历史表格在单轨迹协议下使用 375 步 Flow，正式 Experiment B 使用 20 步。
+`by_k` 中 `k=1` 取每个 spot 的第一条评价 draw，其零基索引为 `fit_samples`。另一项的 `k` 为 `evaluation_samples`，使用全部评价 draws 的均值。两项都在取终点后转回 `[0,1]` 并裁剪，保持当前实验的 ODE 步数、stDiff 反向链和测试划分。
 
 每个诊断组的 `paired_completion` 沿用正文指标和有限基因配对规则。`calibrated_mean` 为该组均值，`delta` 为该组减同一 `k` 的基线，`paired_genes` 记录有效基因数。`preclip_outside_fraction` 是转回 `[0,1]` 前，相应终点在模型坐标中越出 `[-1,1]` 的 spot × 缺失基因元素比例。该比例使用 `1e-6` 的边界容差处理反平移时的浮点舍入，指标评分沿用原裁剪。`observed_test_input_outside_model_range_fraction` 以相同容差记录模型实际接收的已测条件在基线和输入反平移后的越界比例。
 

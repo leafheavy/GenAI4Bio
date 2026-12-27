@@ -16,8 +16,8 @@ from experiment_b_queue import (
 
 
 FORMAL = {
-    "num-times": 8, "fit-samples": 128, "evaluation-samples": 128,
-    "rff-features": 32, "ridge": "1e-4", "ode-steps": 20, "batch-size": 16,
+    "num-times": 8, "fit-samples": 16, "evaluation-samples": 16,
+    "rff-features": 32, "ridge": "1e-4", "ode-steps": 375, "batch-size": 32,
     "max-spots": 0, "seed": 1202,
 }
 DIAGNOSTIC = {
@@ -108,16 +108,7 @@ def evaluate_fold(
     name: str, source: Path, targets: list[Path], fold: int, calibration: Path, output: Path,
     settings: dict, gpu: int, *, allow_failed: bool = False, resume_spots: Path | None = None,
 ) -> None:
-    if (output / "summary.json").is_file() and (output / "translation_diagnostics.json").is_file():
-        return
-    if resume_spots is None:
-        if output.exists():
-            raise RuntimeError(f"Output is incomplete at {output}.")
-        staging = output.with_name(f".{output.name}_{time.time_ns()}")
-        entry = CODE / "experiment_b.py"
-    else:
-        staging = output
-        entry = CODE / "experiment_b_resumable.py"
+    entry = CODE / "experiment_b.py"
     command = [sys.executable, "-Bu", str(entry), "evaluate", *input_args(source), "--fold", str(fold)]
     for target in targets:
         command.extend(("--target-run-dir", str(target)))
@@ -129,11 +120,9 @@ def evaluate_fold(
     logged(f"{name}/precheck", [*command, "--check-only"])
     if resume_spots is not None:
         command.extend(("--resume-spots", str(resume_spots)))
-    logged(f"{name}/evaluate", [*command, "--device", "cuda:0", "--output-dir", str(staging)], gpu=gpu)
-    if not (staging / "summary.json").is_file() or not (staging / "translation_diagnostics.json").is_file():
-        raise RuntimeError(f"Evaluation in {staging} did not produce its expected summaries.")
-    if staging != output:
-        staging.rename(output)
+    logged(f"{name}/evaluate", [*command, "--device", "cuda:0", "--output-dir", str(output)], gpu=gpu)
+    if not (output / "summary.json").is_file() or not (output / "translation_diagnostics.json").is_file():
+        raise RuntimeError(f"Evaluation in {output} did not produce its expected summaries.")
 
 
 def verify_local_pair(dataset: str) -> None:

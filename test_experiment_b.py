@@ -240,6 +240,7 @@ class ExperimentBTests(unittest.TestCase):
                 directories.append(root / str(fold))
                 save_json(reference, directories[-1] / "summary.json")
             summarize(directories, root / "aggregate")
+            summarize(directories, root / "aggregate")  # A verified rerun can regenerate grid tables.
             summary = load_json(root / "aggregate" / "summary.json")
             self.assertEqual(summary["paired_completion"]["MSE"]["delta"], 3.0)
             self.assertEqual(summary["path_across_target_seeds"]["G_dyn"]["mean"], 4.5)

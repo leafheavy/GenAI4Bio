@@ -28,7 +28,7 @@ PROFILES = {
     "48G": PROFILE_STARTS["48G"],
 }
 TERMINAL = {"complete", "gate_failed", "failed"}
-RESUMABLE = CODE / "experiment_b_resumable.py"
+PROBE_BATCHES = (32, 16)
 
 
 def info(path: Path) -> dict:
@@ -141,7 +141,7 @@ def evaluation_batch(dataset: str, method: str, fold: int, source: Path, targets
     with lock(state.with_suffix(".lock")):
         if state.is_file():
             return int(read_json(state)["batch_size"])
-        for batch_size in (256, 128, 64, 32, 16):
+        for batch_size in PROBE_BATCHES:
             name = f"batch_probe/{dataset}_{method}/batch{batch_size}"
             output = RUN / "diagnostics" / "batch_probe" / f"{dataset}_{method}" / f"batch{batch_size}"
             started = time.monotonic()
@@ -307,7 +307,7 @@ def worker(profile: str, gpu: int) -> None:
             eligible = [task for task in folds if status("probe", *task[:2], 1) in TERMINAL]
             if any(take_task("training", *task, gpu) for task in eligible):
                 continue
-            if not all_terminal("probe", probes) or not all_terminal("training", folds) or not RESUMABLE.is_file():
+            if not all_terminal("probe", probes) or not all_terminal("training", folds):
                 time.sleep(15)
                 continue
             if any(take_task("formal", *task, gpu) for task in folds):
@@ -346,11 +346,11 @@ def launch(profile: str) -> None:
             "profile": profile, "models": PROFILES[profile], "folds": FOLDS, "target_seeds": SEEDS,
             "stages": ["probe", "training", "formal", "gate_diagnostics"],
             "formal_scientific_settings": {key: value for key, value in FORMAL.items() if key != "batch-size"},
-            "batch_probe_candidates": (256, 128, 64, 32, 16),
+            "batch_probe_candidates": PROBE_BATCHES,
             "queue_control": str(Path(__file__).resolve()),
         }
-        if file.is_file() and info(file).get("profile") != profile:
-            raise ValueError("An existing queue is associated with another server profile.")
+        if file.is_file() and info(file) != json.loads(json.dumps(plan)):
+            raise ValueError("Queue settings changed. Use a new run directory.")
         write_state(file, plan)
         for gpu in (0, 1):
             file = RUN / "state" / f"schedule_gpu{gpu}.json"
