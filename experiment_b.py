@@ -128,6 +128,15 @@ def _load_references(args, method, experiment, info, device):
                        if key not in ("show_progress", "make_plots", "num_workers", "fail_on_performance"))
             ):
                 raise ValueError("Checkpoint gene fold, training seed or settings disagree with its run metadata.")
+            if not args.allow_failed_performance:
+                if method == "stdiff":
+                    from stdiff_protocol import require_stdiff_performance
+                    require_stdiff_performance(saved, args.evaluation_samples)
+                else:
+                    domain = saved.get("training_domain", "source")
+                    gate = saved["source_performance" if domain == "source" else "target_validation_performance"]
+                    if gate["num_noise_samples"] != args.evaluation_samples or gate["ode_steps"] != args.ode_steps:
+                        raise ValueError("Flow validation and evaluation sampling budgets differ.")
             if method == "source_flow":
                 config = run_experiment["model"].copy()
                 config.setdefault("architecture", saved["model_config"]["architecture"])
@@ -812,10 +821,10 @@ def add_sampling_arguments(run):
     run.add_argument("--evaluation-samples", type=int, default=16)
     run.add_argument("--batch-size", type=int, default=32)
     run.add_argument("--rff-features", type=int, default=32)
-    run.add_argument("--ode-steps", type=int, default=375)
+    run.add_argument("--ode-steps", type=int, default=150)
     run.add_argument("--ridge", type=float, default=1e-4)
     run.add_argument("--seed", type=int, default=1202, help="Evaluation sampling seed.")
-    run.add_argument("--allow-failed-performance", action="store_true", help="Diagnostic Flow only: bypass its validation quality gate.")
+    run.add_argument("--allow-failed-performance", action="store_true", help="Diagnostics only: allow checkpoints below the validation gate.")
     run.add_argument("--no-progress", action="store_true")
 
 

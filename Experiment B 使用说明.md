@@ -6,11 +6,19 @@
 
 | stDiff 训练和反向采样步数 | Flow 评价 RK4 步数 | 用途 |
 |---:|---:|---|
-| 1500 | 375 | 当前默认 |
+| 1500 | 375 | 历史预算 |
 | 900 | 225 | 可选缩步验证 |
-| 600 | 150 | 可选缩步验证 |
+| 600 | 150 | 本轮预算 |
 
-对照时固定训练轮数、划分、架构、种子、校准和测试点。stDiff 在源训练时设置 `training.py --steps T --epochs 900`，目标从本轮源目录读取配置并独立初始化。Flow 在评价时设置 `--ode-steps`，每步 RK4 求值四次，另有 8 次速度读出。对齐的是积分预算。各档都要单独报告路径风险和终点指标，缩步会改变研究的生成过程。
+对照时固定训练轮数、划分、架构、种子、校准和测试点。stDiff 在源训练时设置 `training.py --steps 600 --epochs 300`，目标从本轮源目录读取配置并独立初始化。Flow 在评价时设置 `--ode-steps`，每步 RK4 求值四次，另有 8 次速度读出。对齐的是积分预算。各档都要单独报告路径风险和终点指标，缩步会改变研究的生成过程。
+
+两种模型均在独立验证集上用 16 条生成轨迹取均值，再裁剪并评分。通过条件为相对训练基因均值的 MSE 比值不超过 1、逐基因 SPCC 中位数不低于 0，且损失与指标有限。验证用的轨迹数、Flow 的 RK4 步数应与评价一致。stDiff 的扩散步数来自训练配置。正式模式拒绝未通过门槛或缺少验证记录的模型。诊断模式可显式追加 `--allow-failed-performance`。
+
+旧 Flow 的 K 扫描只使用冻结权重和验证集，按相同噪声序列的前 1、4、16、32、64 条轨迹分别评分。每个权重单独输出 CSV，并核对原始 K=4 分数。示例命令如下。
+
+```bash
+python flow_validation_k.py --run-dir "$FLOW_RUN" --fold 1 --output results/flow_validation_k/fold1_source.csv
+```
 
 ## 1. 初始化
 
@@ -18,9 +26,9 @@
 
 ```bash
 METHOD=source_flow
-SOURCE_RUN=./results/fresh_1500/dataset2_flow_missing_only
+SOURCE_RUN=./results/fresh_600/dataset2_flow_missing_only
 # METHOD=stdiff
-# SOURCE_RUN=./results/fresh_1500/dataset2_stdiff
+# SOURCE_RUN=./results/fresh_600/dataset2_stdiff
 DEVICE=cuda:0
 MODEL_SEEDS=(1212 1213 1214)
 FOLDS=(1 2 3 4 5)
@@ -41,7 +49,7 @@ SPLIT_SEED=${INFO[1]}
 DATA_ARGS=(--sc-path "${INFO[2]}" --spatial-path "${INFO[3]}")
 # 数据迁移后，可修改 DATA_ARGS 指向内容相同的新位置，入口会验证文件 SHA-256。
 
-ROOT="./results/experiment_b/fresh_1500/${DATASET}_${METHOD}_seed${SPLIT_SEED}"
+ROOT="./results/experiment_b/fresh_600/${DATASET}_${METHOD}_seed${SPLIT_SEED}"
 TARGET_RUNS=()
 TARGET_ARGS=()
 for model_seed in "${MODEL_SEEDS[@]}"; do
@@ -51,7 +59,7 @@ for model_seed in "${MODEL_SEEDS[@]}"; do
 done
 
 EVAL_ARGS=(--num-times 8 --fit-samples 16 --evaluation-samples 16
-  --rff-features 32 --ridge 1e-4 --ode-steps 375 --batch-size 32 --max-spots 0 --seed 1202)
+  --rff-features 32 --ridge 1e-4 --ode-steps 150 --batch-size 32 --max-spots 0 --seed 1202)
 TRAIN_EXTRA=()
 DIAGNOSTIC=()
 ```
@@ -62,7 +70,7 @@ DIAGNOSTIC=()
 
 ### stDiff
 
-`training.py` 复用原有 stDiff 目标函数和 denoiser，读取源运行的 gene folds、模型配置、扩散步数与训练设置，沿用最后一轮权重保存规则。默认源训练参数和模型配置来自 `SOURCE_RUN`。训练 seed 使用下方循环给出的各个 `model_seed`，ST 划分使用固定的 `SPLIT_SEED`。
+`training.py` 复用原有 stDiff 目标函数和 denoiser，读取源运行的 gene folds、模型配置、扩散步数与训练设置，使用固定验证噪声，选择验证集去噪损失最低的一轮。源模型使用与 Flow 同种子、同划分的 80% 训练细胞和 20% 验证细胞。默认源训练参数和模型配置来自 `SOURCE_RUN`。训练 seed 使用下方循环给出的各个 `model_seed`，ST 划分使用固定的 `SPLIT_SEED`。
 
 ```bash
 for i in "${!MODEL_SEEDS[@]}"; do

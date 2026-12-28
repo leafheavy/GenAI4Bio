@@ -261,8 +261,8 @@ class SourceFlowTrainSettings:
     validation_fraction: float = 0.2
     validation_batch_size: int = 32
     validation_max_samples: int = 512
-    validation_num_noise_samples: int = 4
-    validation_ode_steps: int = 20
+    validation_num_noise_samples: int = 16
+    validation_ode_steps: int = 150
     max_validation_relative_mse: float = 1.0
     min_validation_spcc: float = 0.0
     fail_on_performance: bool = True
@@ -1971,8 +1971,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--validation-batch-size", type=int, default=32)
     parser.add_argument("--validation-max-samples", type=int, default=512)
-    parser.add_argument("--validation-num-noise-samples", type=int, default=4)
-    parser.add_argument("--validation-ode-steps", type=int, default=20)
+    parser.add_argument("--validation-num-noise-samples", type=int, default=16)
+    parser.add_argument("--validation-ode-steps", type=int, default=150)
     parser.add_argument(
         "--early-stopping-patience",
         type=int,

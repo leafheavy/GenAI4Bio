@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -73,6 +74,8 @@ class TrainSettings:
     deterministic: bool = False
     make_plots: bool = True
     augment_source: bool = False
+    validation_num_noise_samples: int = 16
+    validation_batch_size: int = 32
 
     @classmethod
     def from_mapping(
@@ -103,6 +106,8 @@ class TrainSettings:
             raise ValueError("epochs must be positive.")
         if settings.batch_size < 1:
             raise ValueError("batch_size must be positive.")
+        if min(settings.validation_num_noise_samples, settings.validation_batch_size) < 1:
+            raise ValueError("Validation draw count and batch size must be positive.")
         if settings.depth < 1:
             raise ValueError("depth must be positive.")
         return settings
@@ -177,6 +182,7 @@ def train_one_fold(
     device: torch.device,
     show_progress: bool = True,
     sc_mean: np.ndarray | None = None,
+    validation_loader=None, validation_seed: int = 0,
 ) -> tuple[list[dict[str, float | int]], torch.optim.Optimizer]:
     """Run one gene fold with the method-specific objective."""
 
@@ -202,9 +208,10 @@ def train_one_fold(
         if show_progress
         else range(epochs)
     )
-    model.train()
-
+    best_loss = float("inf")
+    best_state = None
     for epoch in epoch_iterator:
+        model.train()
         epoch_loss = 0.0
         batch_count = 0
         for expression, condition in dataloader:
@@ -228,28 +235,67 @@ def train_one_fold(
             lr_scheduler.step()
         epoch_loss /= batch_count
         history.append({"epoch": epoch + 1, "loss": epoch_loss})
+        if validation_loader is not None:
+            value = _stdiff_validation_loss(
+                model, validation_loader, noise_scheduler, mask_tensor, device, validation_seed,
+            )
+            if not np.isfinite([epoch_loss, value]).all():
+                raise FloatingPointError("Nonfinite stDiff training or validation loss.")
+            history[-1]["validation_loss"] = value
+            if value < best_loss:
+                best_loss = value
+                best_epoch = epoch + 1
+                best_state = deepcopy((model.state_dict(), optimizer.state_dict()))
         if show_progress:
             epoch_iterator.set_postfix_str(f"loss:{epoch_loss:.5f}")
 
+    if best_state is not None:
+        model.load_state_dict(best_state[0])
+        optimizer.load_state_dict(best_state[1])
+        for row in history:
+            row["selected_checkpoint"] = int(row["epoch"] == best_epoch)
     return history, optimizer
 
 
 @torch.no_grad()
-def _stdiff_validation_loss(model, data, indices, settings, device) -> float:
-    loader = get_data_loader(
-        data.spatial_expression[indices], data.spatial_condition[indices],
-        batch_size=settings.batch_size, is_shuffle=False, seed=settings.model_seed,
-        num_workers=settings.num_workers,
-    )
+def _stdiff_validation_loss(model, loader, scheduler, mask, device, seed):
+    """Replay the same validation noise every epoch without changing training randomness."""
     model.eval()
-    set_seed(settings.model_seed, deterministic=settings.deterministic)
-    scheduler = build_noise_scheduler("stdiff", settings.diffusion_steps)
-    mask = torch.as_tensor(data.mask, device=device)
     total = 0.0
-    for expression, condition in loader:
-        loss = _diffusion_loss(model, scheduler, expression.to(device), condition.to(device), mask)
-        total += float(loss.item()) * len(expression)
-    return total / len(indices)
+    devices = [device.index if device.index is not None else torch.cuda.current_device()] if device.type == "cuda" else []
+    with torch.random.fork_rng(devices=devices):
+        torch.random.default_generator.manual_seed(seed)
+        for index in devices:
+            torch.cuda.default_generators[index].manual_seed(seed)
+        for expression, condition in loader:
+            loss = _diffusion_loss(model, scheduler, expression.to(device), condition.to(device), mask)
+            total += loss.item() * len(expression)
+    return total / len(loader.dataset)
+
+
+@torch.no_grad()
+def _stdiff_performance(model, expression, condition, train_mean, fold, mask, names, genes, settings, device, loss):
+    from inference import sample_stdiff
+    from source_flow import score_validation_draws
+
+    scheduler = build_noise_scheduler("stdiff", settings.diffusion_steps)
+    seed = settings.model_seed + 20_000 + fold.fold
+    generator = torch.Generator(device=device).manual_seed(seed)
+    draws, batch = settings.validation_num_noise_samples, settings.validation_batch_size
+    batches = tuple((None, c.to(device)) for c in torch.from_numpy(condition).split(batch))
+    total = np.zeros_like(expression, dtype=np.float64)
+    for _ in range(draws):
+        total += sample_stdiff(
+            model, batches, scheduler, mask=mask, ground_truth=condition, device=device,
+            num_steps=settings.diffusion_steps, sample_shape=expression.shape,
+            show_progress=False, generator=generator,
+        )
+    metrics = score_validation_draws(
+        torch.from_numpy((total / draws).astype(np.float32)), torch.from_numpy(expression),
+        torch.as_tensor(fold.test_indices), torch.from_numpy(train_mean), genes, names,
+        validation_loss=loss, num_noise_samples=draws, batch_size=batch,
+    )
+    return dict(metrics, validation_loss=loss, diffusion_steps=settings.diffusion_steps, seed=seed)
 
 
 def _resolve_input_paths(
@@ -293,6 +339,7 @@ def train_experiment(
     architecture: str | None = None,
     training_domain: str = "source",
     source_run_dir: str | Path | None = None,
+    allow_failed_performance: bool = False,
     fold: int | None = None,
 ) -> Path:
     """Train all gene folds and save portable, structured checkpoints."""
@@ -438,6 +485,8 @@ def train_experiment(
             "imdt_default_repaint": False if method_key == "imdt" else None,
         },
     }
+    if method_key == "stdiff":
+        experiment["algorithm_notes"]["checkpoint_selection"] = f"best_{training_domain}_validation_loss"
     if reference is not None:
         if (
             any(data_info[key] != reference.data_info[key] for key in ("sc_sha256", "spatial_sha256", "genes"))
@@ -464,8 +513,7 @@ def train_experiment(
             },
         )
         experiment["algorithm_notes"].update(
-            training_samples="target_spatial_train", checkpoint_selection="last_epoch",
-            target_validation="final_checkpoint_loss",
+            training_samples="target_spatial_train", target_validation="held_out_denoising_loss",
         )
     if method_key == "spadit":
         experiment["model"].update(
@@ -494,14 +542,35 @@ def train_experiment(
     save_json(experiment, run_dir / "experiment.json")
 
     all_history: list[dict[str, float | int | str]] = []
+    failures = []
+    performance_path = run_dir / ("target_validation_performance.json" if target_training else "stdiff_performance.json")
+    performance = load_json(performance_path) if performance_path.exists() else {}
     for fold in selected_folds:
         # Reset model/CUDA seeds for every fold.
         set_seed(settings.model_seed, deterministic=settings.deterministic)
         fold_data = build_fold_data(prepared, fold, method=method_key)
         expression, condition = fold_data.train_expression, fold_data.train_condition
-        if reference is not None:
-            expression = fold_data.spatial_expression[train_indices]
-            condition = fold_data.spatial_condition[train_indices]
+        validation_loader = None
+        if method_key == "stdiff":
+            from source_flow_training import _split_source_cells, _atomic_torch_save
+            if target_training:
+                expression, condition = fold_data.spatial_expression, fold_data.spatial_condition
+                names = np.asarray(prepared.adata_spatial.obs_names)
+            else:
+                names = np.asarray(prepared.adata_seq.obs_names)
+                train_indices, validation_indices = (
+                    idx.numpy() for idx in _split_source_cells(
+                        len(expression), 0.2, augment_source=settings.augment_source,
+                        generator=torch.Generator().manual_seed(settings.model_seed + fold.fold),
+                    )
+                )
+                if settings.augment_source:
+                    names = np.tile(names[:len(expression) // 2], 2)
+            val_x, val_c = expression[validation_indices], condition[validation_indices]
+            expression, condition = expression[train_indices], condition[train_indices]
+            validation_loader = get_data_loader(
+                val_x, val_c, batch_size=settings.batch_size, is_shuffle=False, seed=settings.model_seed,
+            )
         train_loader = get_data_loader(
             expression,
             condition,
@@ -521,6 +590,7 @@ def train_experiment(
             diffusion_steps=settings.diffusion_steps,
             device=resolved_device,
             show_progress=settings.show_progress,
+            validation_loader=validation_loader, validation_seed=settings.model_seed + 10_000 + fold.fold,
             sc_mean=fold_data.spatial_condition.mean(axis=0) if method_key == "spadit" else None,
         )
         for record in history:
@@ -541,18 +611,28 @@ def train_experiment(
             "training_settings": asdict(settings),
             "epoch": settings.epochs,
         }
-        if reference is not None:
-            validation_loss = _stdiff_validation_loss(model, fold_data, validation_indices, settings, resolved_device)
-            if not np.isfinite(validation_loss) or not np.isfinite([entry["loss"] for entry in history]).all():
-                raise FloatingPointError("Target stDiff produced a nonfinite training or validation loss.")
-            checkpoint.update(
-                preprocessing=GENE_LOCAL_PREPROCESSING, training_domain="target", training_status="complete",
-                target_spot_protocol=TARGET_HELD_OUT_SPOTS, train_indices=train_indices,
-                validation_indices=validation_indices, target_transfer_spot_indices=test_indices,
-                checkpoint_selection="last_epoch", target_validation_loss=validation_loss,
-            )
         checkpoint_path = checkpoint_dir / f"fold_{fold.fold:02d}.pt"
-        if target_training:
+        if method_key == "stdiff":
+            best = next(row for row in history if row["selected_checkpoint"])
+            metrics = _stdiff_performance(
+                model, val_x, val_c, expression.mean(axis=0), fold, fold_data.mask,
+                names[validation_indices], prepared.genes.tolist(), settings, resolved_device,
+                best["validation_loss"],
+            )
+            performance[f"fold_{fold.fold:02d}"] = metrics
+            save_json(performance, performance_path)
+            if not metrics["passed"]:
+                failures.append(fold.fold)
+            checkpoint.update(
+                preprocessing=GENE_LOCAL_PREPROCESSING, training_domain=training_domain,
+                training_status="complete", train_indices=train_indices, validation_indices=validation_indices,
+                checkpoint_selection=experiment["algorithm_notes"]["checkpoint_selection"],
+                training_stopped_epoch=settings.epochs, epoch=best["epoch"],
+                validation_loss=best["validation_loss"], validation_performance=metrics,
+            )
+            if target_training:
+                checkpoint.update(target_spot_protocol=TARGET_HELD_OUT_SPOTS, target_transfer_spot_indices=test_indices,
+                                  target_validation_loss=best["validation_loss"])
             _atomic_torch_save(checkpoint, checkpoint_path)
         else:
             torch.save(checkpoint, checkpoint_path)
@@ -570,6 +650,8 @@ def train_experiment(
             history_frame,
             output_path=run_dir / "training_loss.png",
         )
+    if failures and not allow_failed_performance:
+        raise RuntimeError(f"stDiff validation gate failed for folds {failures}. See {performance_path}")
     return run_dir
 
 
@@ -617,6 +699,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fold", type=int, help="Train only this gene fold; default: all folds.")
     parser.add_argument("--training-domain", choices=("source", "target"), default="source")
     parser.add_argument("--source-run-dir", help="Source stDiff run to match when training a supervised target model.")
+    parser.add_argument("--validation-num-noise-samples", type=int)
+    parser.add_argument("--validation-batch-size", type=int)
+    parser.add_argument("--allow-failed-performance", action="store_true", help="Keep failed folds for diagnostic evaluation.")
     parser.add_argument("--allow-existing", action="store_true")
     parser.add_argument("--no-progress", action="store_true")
     parser.add_argument("--no-plots", action="store_true")
@@ -638,6 +723,7 @@ def main() -> None:
         architecture=args.architecture,
         training_domain=args.training_domain,
         source_run_dir=args.source_run_dir,
+        allow_failed_performance=args.allow_failed_performance,
         fold=args.fold,
         train_params={
             "batch_size": args.batch_size,
@@ -650,6 +736,8 @@ def main() -> None:
             "augment_source": args.augment_source,
             "noise_std": args.noise_std,
             "model_seed": args.model_seed,
+            "validation_num_noise_samples": args.validation_num_noise_samples,
+            "validation_batch_size": args.validation_batch_size,
             "show_progress": not args.no_progress,
             "make_plots": not args.no_plots,
         },

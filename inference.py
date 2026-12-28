@@ -715,10 +715,14 @@ def run_inference(
         run_architecture = architecture
 
         fold_data = build_fold_data(prepared, fold, method=method)
+        complete = checkpoint.get("epoch") == settings["epochs"]
+        if method == "stdiff":
+            from stdiff_protocol import completed_stdiff_epoch
+            complete = completed_stdiff_epoch(checkpoint, settings["epochs"])
         if (calibrations or method == "spadit") and (
             not np.array_equal(checkpoint.get("mask"), fold_data.mask)
             or not np.array_equal(checkpoint.get("test_indices"), fold.test_indices)
-            or checkpoint.get("epoch") != settings["epochs"]
+            or not complete
             or checkpoint_settings.get("diffusion_steps") != diffusion_steps
         ):
             raise ValueError(f"Checkpoint training settings or gene mask differ in {checkpoint_file}.")

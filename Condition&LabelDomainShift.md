@@ -28,11 +28,11 @@ DATA=(--sc-path "$ROOT/split/source.h5ad" --spatial-path "$ROOT/split/target.h5a
 训练时先不加平移。两个家族共享划分，源模型只在源子集训练。独立目标参考沿用 Experiment B 的 60/20/20 划分。各自的源和目标权重可供全部组别及强度复用。旧的全 SC 源权重可能已经见过伪目标测试细胞，本脚本要求训练数据哈希与划分一致。
 
 ```bash
-python training.py --method stdiff --dataset dataset2 "${DATA[@]}" --output-dir "$ROOT/stdiff_source"
+python training.py --method stdiff --dataset dataset2 --steps 600 --epochs 300 "${DATA[@]}" --output-dir "$ROOT/stdiff_source"
 python training.py --method stdiff --training-domain target --source-run-dir "$ROOT/stdiff_source" \
   "${DATA[@]}" --model-seed 1212 --output-dir "$ROOT/stdiff_target1212"
 
-FLOW=(--dataset dataset2 --flow-mode missing-only --hidden-size 256 --depth 6 --heads 16)
+FLOW=(--dataset dataset2 --epochs 300 --validation-max-samples 100000 --validation-num-noise-samples 16 --validation-ode-steps 150 --flow-mode missing-only --hidden-size 256 --depth 6 --heads 16)
 python source_flow_training.py "${FLOW[@]}" "${DATA[@]}" --output-dir "$ROOT/source_flow_source"
 python source_flow_training.py "${FLOW[@]}" "${DATA[@]}" --training-domain target \
   --model-seed 1212 --output-dir "$ROOT/source_flow_target1212"
@@ -49,7 +49,7 @@ done
 ```
 
 - 示例使用单个目标种子。多种子时分别训练，再重复传入 `--target-run-dir`。正式 Flow 保留验证门槛。
-- 默认六组五折、α=1、全量留出点、16 条拟合和 16 条独立评价轨迹、8 个区间或时点。Flow 默认 375 步 RK4。可用 `--cases B C --fold 1 --alpha 0 0.5 1` 做子集检查。`--sweep` 使用 0、0.25、0.5、0.75、1、1.25。
+- 默认六组五折、α=1、全量留出点、16 条拟合和 16 条独立评价轨迹、8 个区间或时点。Flow 默认 150 步 RK4。可用 `--cases B C --fold 1 --alpha 0 0.5 1` 做子集检查。`--sweep` 使用 0、0.25、0.5、0.75、1、1.25。
 - 同一折内 A/F、B/C/D/E 分组缓存生成样本。各强度共用基线和未加 b 的参考样本。每个 b 单独搬运参考并重新计算所有指标。缓存临时保存在输出目录，折结束后清理。另选目录加 `--no-reuse` 可验证结果。
 - 中断后用相同命令重跑。完整折经校验后跳过，未完成折从已提交的 spot 接续。更换训练权重、划分或采样配置时用新目录。旧版结果不会加入新汇总。
 - 每折仅按 a 拟合平移，A/F 共用一次，B/C/D/E 共用一次。拟合、验证和带宽估计均不使用 b。α 仅乘在选定的平移上。测试集分数用于诊断，不能用来选部署强度。

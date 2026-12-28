@@ -102,9 +102,9 @@ def run_views(dataset: str, method: str, fold: int) -> tuple[Path, list[Path]]:
     return source, targets
 
 
-def source_performance(dataset: str, fold: int) -> dict:
-    root = source_dir(dataset, "source_flow", fold)
-    value = read_json(root / "source_flow_performance.json")[f"fold_{fold:02d}"]
+def source_performance(dataset: str, fold: int, method: str = "source_flow") -> dict:
+    root = source_dir(dataset, method, fold)
+    value = read_json(root / f"{method}_performance.json")[f"fold_{fold:02d}"]
     return {k: value.get(k) for k in ("passed", "relative_mse", "median_SPCC", "validation_cfm_loss")}
 
 
@@ -174,9 +174,9 @@ def run_formal(dataset: str, method: str, fold: int, gpu: int, *, diagnostic: bo
     if any(state.get("status") not in {"complete", "gate_failed"} for state in states):
         raise RuntimeError("Three completed target checkpoints are required.")
     gates = {}
-    if method == "source_flow":
+    if method in ("source_flow", "stdiff"):
         gates = {
-            "source": source_performance(dataset, fold),
+            "source": source_performance(dataset, fold, method),
             "targets": {str(seed): state.get("performance", {}) for seed, state in zip(SEEDS, states)},
         }
         failed = gates["source"]["passed"] is not True or any(

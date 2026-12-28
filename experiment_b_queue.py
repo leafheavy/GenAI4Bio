@@ -174,14 +174,14 @@ def train_one(dataset: str, method: str, fold: int, seed: int, gpu: int) -> str:
                 write_state(state_file, state)
                 code = child.wait()
         status = "complete" if code == 0 and checkpoint.is_file() else "failed"
-        if method == "source_flow" and checkpoint.is_file():
+        if method in ("source_flow", "stdiff") and checkpoint.is_file():
             performance_file = run / "target_validation_performance.json"
             if performance_file.is_file():
                 performance = read_json(performance_file).get(f"fold_{fold:02d}", {})
                 if performance.get("passed") is False:
                     status = "gate_failed"
                 state["performance"] = {
-                    key: performance.get(key) for key in ("passed", "relative_mse", "median_SPCC", "validation_cfm_loss")
+                    key: performance.get(key) for key in ("passed", "relative_mse", "median_SPCC", "validation_cfm_loss", "validation_loss")
                 }
         write_state(state_file, {**state, "status": status, "exit_code": code, "finished": utc_now()})
         return status

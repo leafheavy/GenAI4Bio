@@ -46,6 +46,31 @@ def read_stdiff_metadata(run_dir: str | Path, domain: str) -> StDiffMetadata:
     return StDiffMetadata(root, experiment, data_info, folds, domain)
 
 
+def completed_stdiff_epoch(checkpoint, epochs):
+    """A finished best-checkpoint run records both the selected and final epoch."""
+    if checkpoint.get("checkpoint_selection", "last_epoch") == "last_epoch":
+        return checkpoint.get("epoch") == epochs
+    domain = checkpoint.get("training_domain", "source")
+    return (
+        checkpoint.get("checkpoint_selection") == f"best_{domain}_validation_loss"
+        and checkpoint.get("training_stopped_epoch") == epochs
+        and 1 <= checkpoint.get("epoch", 0) <= epochs
+        and np.isfinite(checkpoint.get("validation_loss", np.nan))
+    )
+
+
+def require_stdiff_performance(checkpoint, draws):
+    p = checkpoint.get("validation_performance", {})
+    if (
+        p.get("passed") is not True or p.get("quality_gate_applied") is not True
+        or p.get("num_noise_samples") != draws
+        or p.get("diffusion_steps") != checkpoint["training_settings"]["diffusion_steps"]
+        or p.get("relative_mse") is None or not 0 <= p["relative_mse"] <= 1
+        or p.get("median_SPCC") is None or not 0 <= p["median_SPCC"] <= 1
+    ):
+        raise ValueError("stDiff validation gate failed, missing, or has a different sampling budget.")
+
+
 def validate_stdiff_checkpoint(metadata: StDiffMetadata, checkpoint: dict, fold: int) -> dict:
     """Return the checked model configuration, including legacy source architecture tags."""
     experiment, data_info = metadata.experiment, metadata.data_info
@@ -66,7 +91,9 @@ def validate_stdiff_checkpoint(metadata: StDiffMetadata, checkpoint: dict, fold:
         or not np.array_equal(checkpoint.get("mask"), mask)
         or not np.array_equal(checkpoint.get("test_indices"), record["test_indices"])
         or list(checkpoint.get("test_genes", ())) != record["test_genes"]
-        or checkpoint.get("epoch") != settings["epochs"]
+        or not completed_stdiff_epoch(checkpoint, settings["epochs"])
+        or checkpoint.get("checkpoint_selection", "last_epoch")
+        != experiment.get("algorithm_notes", {}).get("checkpoint_selection", "last_epoch")
         or any(saved.get(key) != settings[key]
                for key in ("n_splits", "split_seed", "model_seed", "diffusion_steps", "epochs"))
         or saved.get("augment_source", True) != settings.get("augment_source", True)
@@ -74,7 +101,6 @@ def validate_stdiff_checkpoint(metadata: StDiffMetadata, checkpoint: dict, fold:
         raise ValueError(f"Incompatible or unfinished {metadata.domain} stDiff checkpoint: {metadata.checkpoint_path(fold)}.")
     if metadata.domain == "target" and (
         saved.get("augment_source", True)
-        or checkpoint.get("checkpoint_selection") != "last_epoch"
         or not np.isfinite(float(checkpoint.get("target_validation_loss", np.nan)))
     ):
         raise ValueError("Target stDiff requires an unaugmented, completed ST-trained checkpoint with finite validation loss.")

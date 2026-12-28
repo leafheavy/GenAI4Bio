@@ -17,12 +17,12 @@ from experiment_b_queue import (
 
 FORMAL = {
     "num-times": 8, "fit-samples": 16, "evaluation-samples": 16,
-    "rff-features": 32, "ridge": "1e-4", "ode-steps": 375, "batch-size": 32,
+    "rff-features": 32, "ridge": "1e-4", "ode-steps": 150, "batch-size": 32,
     "max-spots": 0, "seed": 1202,
 }
 DIAGNOSTIC = {
     **FORMAL, "num-times": 4, "fit-samples": 16, "evaluation-samples": 16,
-    "rff-features": 16, "ode-steps": 375, "batch-size": 32, "max-spots": 8,
+    "rff-features": 16, "ode-steps": 150, "batch-size": 32, "max-spots": 8,
 }
 
 

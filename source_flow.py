@@ -663,6 +663,81 @@ def require_flow_performance(
     return performance
 
 
+def score_validation_draws(
+    prediction, expression_cpu, target_indices, baseline_cpu, genes, spot_names, *,
+    validation_loss, num_noise_samples, batch_size, max_relative_mse=1.0, min_median_spcc=0.0,
+    apply_quality_gate=True, output_dir=None,
+):
+    """Score the mean draw before clipping, using only the training gene means as baseline."""
+    truth = ((expression_cpu.index_select(1, target_indices) + 1.0) / 2.0).clamp(0, 1)
+    imputed = ((prediction.index_select(1, target_indices) + 1.0) / 2.0).clamp(0, 1)
+    baseline = ((baseline_cpu.index_select(0, target_indices) + 1.0) / 2.0).clamp(0, 1)
+    baseline = baseline.reshape(1, -1).expand_as(truth)
+    mse = float(torch.mean((imputed - truth).square()).item())
+    baseline_mse = float(torch.mean((baseline - truth).square()).item())
+    if not np.isfinite(mse) or not np.isfinite(baseline_mse):
+        raise FlowPerformanceError(
+            "Flow-imputation MSE is non-finite; refusing to write invalid metrics."
+        )
+    relative_mse = mse / baseline_mse if baseline_mse > 0 else float("inf")
+
+    try:
+        from .metric import evaluate_prediction
+    except ImportError:
+        from metric import evaluate_prediction
+
+    selected_genes = [str(genes[index]) for index in target_indices.tolist()]
+    result = evaluate_prediction(
+        imputed.numpy(),
+        truth.numpy(),
+        genes=selected_genes,
+        index=[str(value) for value in spot_names],
+        include_clustering=False,
+        output_dir=output_dir,
+    )
+    technical = {
+        key: float(value) for key, value in result.summary.iloc[0].to_dict().items()
+    }
+    median_spcc = technical.get("SPCC", float("nan"))
+    passed = (
+        bool(
+            np.isfinite(validation_loss)
+            and np.isfinite(relative_mse)
+            and relative_mse <= max_relative_mse
+            and np.isfinite(median_spcc)
+            and median_spcc >= min_median_spcc
+        )
+        if apply_quality_gate
+        else None
+    )
+
+    def finite_or_none(value: Optional[float]) -> Optional[float]:
+        return float(value) if value is not None and np.isfinite(value) else None
+
+    return {
+        "passed": passed,
+        "quality_gate_applied": apply_quality_gate,
+        "mse": mse,
+        "baseline_mse": baseline_mse,
+        "relative_mse": finite_or_none(relative_mse),
+        "median_SPCC": finite_or_none(median_spcc),
+        "median_SSIM": finite_or_none(technical.get("SSIM")),
+        "median_RMSE": finite_or_none(technical.get("RMSE")),
+        "median_JS": finite_or_none(technical.get("JS")),
+        "num_evaluation_samples": int(expression_cpu.shape[0]),
+        # Retained for compatibility with existing analysis scripts. Consult
+        # context.evaluation_domain to distinguish source cells from ST spots.
+        "num_validation_spots": int(expression_cpu.shape[0]),
+        "num_target_genes": int(target_indices.numel()),
+        "num_noise_samples": num_noise_samples,
+        "batch_size": min(batch_size, expression_cpu.shape[0]),
+        "quality_thresholds": (
+            {"max_relative_mse": max_relative_mse, "min_median_SPCC": min_median_spcc}
+            if apply_quality_gate else None
+        ),
+    }
+
+
 @torch.no_grad()
 def evaluate_flow_imputation(
     model: nn.Module,
@@ -782,83 +857,15 @@ def evaluate_flow_imputation(
     if observed_mask is not None:
         prediction[:, observed_mask] = condition_cpu[:, :prediction.shape[1]][:, observed_mask]
 
-    truth = ((expression_cpu.index_select(1, target_indices) + 1.0) / 2.0).clamp(0, 1)
-    imputed = ((prediction.index_select(1, target_indices) + 1.0) / 2.0).clamp(0, 1)
-    baseline = ((baseline_cpu.index_select(0, target_indices) + 1.0) / 2.0).clamp(0, 1)
-    baseline = baseline.reshape(1, -1).expand_as(truth)
-    mse = float(torch.mean((imputed - truth).square()).item())
-    baseline_mse = float(torch.mean((baseline - truth).square()).item())
-    if not np.isfinite(mse) or not np.isfinite(baseline_mse):
-        raise FlowPerformanceError(
-            "Flow-imputation MSE is non-finite; refusing to write invalid metrics."
-        )
-    relative_mse = mse / baseline_mse if baseline_mse > 0 else float("inf")
-
-    try:
-        from .metric import evaluate_prediction
-    except ImportError:
-        from metric import evaluate_prediction
-
-    selected_genes = [str(genes[index]) for index in target_indices.tolist()]
     destination = Path(output_dir)
-    result = evaluate_prediction(
-        imputed.numpy(),
-        truth.numpy(),
-        genes=selected_genes,
-        index=[str(value) for value in spot_names],
-        include_clustering=False,
-        output_dir=destination,
+    metrics = score_validation_draws(
+        prediction, expression_cpu, target_indices, baseline_cpu, genes, spot_names,
+        validation_loss=validation_cfm_loss, num_noise_samples=num_noise_samples, batch_size=batch_size,
+        max_relative_mse=max_relative_mse, min_median_spcc=min_median_spcc,
+        apply_quality_gate=apply_quality_gate, output_dir=destination,
     )
-    technical = {
-        key: float(value) for key, value in result.summary.iloc[0].to_dict().items()
-    }
-    median_spcc = technical.get("SPCC", float("nan"))
-    passed = (
-        bool(
-            np.isfinite(validation_cfm_loss)
-            and np.isfinite(relative_mse)
-            and relative_mse <= max_relative_mse
-            and np.isfinite(median_spcc)
-            and median_spcc >= min_median_spcc
-        )
-        if apply_quality_gate
-        else None
-    )
-
-    def finite_or_none(value: Optional[float]) -> Optional[float]:
-        return float(value) if value is not None and np.isfinite(value) else None
-
-    metrics: dict[str, Any] = {
-        "flow_mode": sampler.flow_mode,
-        "passed": passed,
-        "quality_gate_applied": apply_quality_gate,
-        "validation_cfm_loss": finite_or_none(validation_cfm_loss),
-        "mse": mse,
-        "baseline_mse": baseline_mse,
-        "relative_mse": finite_or_none(relative_mse),
-        "median_SPCC": finite_or_none(median_spcc),
-        "median_SSIM": finite_or_none(technical.get("SSIM")),
-        "median_RMSE": finite_or_none(technical.get("RMSE")),
-        "median_JS": finite_or_none(technical.get("JS")),
-        "num_evaluation_samples": int(expression_cpu.shape[0]),
-        # Retained for compatibility with existing analysis scripts. Consult
-        # context.evaluation_domain to distinguish source cells from ST spots.
-        "num_validation_spots": int(expression_cpu.shape[0]),
-        "num_target_genes": int(target_indices.numel()),
-        "num_noise_samples": num_noise_samples,
-        "batch_size": min(batch_size, expression_cpu.shape[0]),
-        "ode_method": ode_method,
-        "ode_steps": ode_steps,
-        "quality_thresholds": (
-            {
-                "max_relative_mse": max_relative_mse,
-                "min_median_SPCC": min_median_spcc,
-            }
-            if apply_quality_gate
-            else None
-        ),
-        "context": dict(metadata or {}),
-    }
+    metrics.update(flow_mode=sampler.flow_mode, validation_cfm_loss=validation_cfm_loss,
+                   ode_method=ode_method, ode_steps=ode_steps, context=dict(metadata or {}))
     destination.mkdir(parents=True, exist_ok=True)
     with (destination / "flow_performance.json").open("w", encoding="utf-8") as handle:
         json.dump(metrics, handle, indent=2, ensure_ascii=False, allow_nan=False)
