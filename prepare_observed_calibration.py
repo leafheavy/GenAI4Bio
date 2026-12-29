@@ -72,7 +72,13 @@ def prepare(args: argparse.Namespace, *, condition_shift: float | None = None) -
     source_preprocessing = source.get("preprocessing")
     if source.get("method") in ("stdiff", "spadit"):
         experiment = load_json(source_run / "experiment.json")
-        if experiment.get("method") != source["method"] or source.get("epoch") != experiment["settings"]["epochs"]:
+        epochs = experiment["settings"]["epochs"]
+        if source["method"] == "stdiff":
+            from stdiff_protocol import completed_stdiff_epoch
+            complete = completed_stdiff_epoch(source, epochs)
+        else:
+            complete = source.get("epoch") == epochs
+        if experiment.get("method") != source["method"] or not complete:
             raise ValueError(f"Observed calibration requires a completed {source['method']} fold checkpoint.")
         source_preprocessing = experiment.get("preprocessing")
     if args.output_dir is not None:
