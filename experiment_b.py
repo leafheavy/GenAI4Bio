@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from functools import partial
 import hashlib
 from importlib.metadata import PackageNotFoundError, version
 import json
@@ -51,21 +52,22 @@ class StDiffPathSource:
     checkpoint: dict
 
 
-def _load_stdiff_pairs(args, device):
-    from Dataloader import load_paired_h5ad, preprocess_pair
+def _stdiff_model(checkpoint, config, device):
     from model import build_model
-    from stdiff_protocol import load_stdiff_checkpoint, read_stdiff_metadata, validate_stdiff_reference
 
-    source_dir, target_dirs = _paired_run_dirs(args)
+    model = build_model("stdiff", **config)
+    model.load_state_dict(checkpoint["model_state_dict"], strict=True)
+    return model.to(device).eval().requires_grad_(False)
+
+
+def load_stdiff_source(args, device):
+    from Dataloader import load_paired_h5ad, preprocess_pair
+    from stdiff_protocol import load_stdiff_checkpoint, read_stdiff_metadata
+
+    source_dir = Path(args.source_run_dir).expanduser().resolve()
     metadata = read_stdiff_metadata(source_dir, "source")
     checkpoint, source_config = load_stdiff_checkpoint(metadata, args.fold)
-
-    def model_from(checkpoint, config):
-        model = build_model("stdiff", **config)
-        model.load_state_dict(checkpoint["model_state_dict"], strict=True)
-        return model.to(device).eval().requires_grad_(False)
-
-    source_model = model_from(checkpoint, source_config)
+    source_model = _stdiff_model(checkpoint, source_config, device)
     source_info = metadata.data_info
     sc_path = Path(args.sc_path or source_info["sc_h5ad"])
     st_path = Path(args.spatial_path or source_info["spatial_h5ad"])
@@ -86,12 +88,20 @@ def _load_stdiff_pairs(args, device):
     # Keep the fold metadata and model only after loading its weights.
     for key in ("model_state_dict", "optimizer_state_dict"):
         source.checkpoint.pop(key, None)
-    del checkpoint, prepared, sc, st
+    return source, metadata
+
+
+def _load_stdiff_pairs(args, device):
+    from stdiff_protocol import load_stdiff_checkpoint, read_stdiff_metadata, validate_stdiff_reference
+
+    _, target_dirs = _paired_run_dirs(args)
+    source, metadata = load_stdiff_source(args, device)
+    source_config = source.checkpoint["model_config"]
     for root in target_dirs:
         target_metadata = read_stdiff_metadata(root, "target")
         target, config = load_stdiff_checkpoint(target_metadata, args.fold)
         validate_stdiff_reference(metadata, target_metadata, source_config, config)
-        target_model = model_from(target, config)
+        target_model = _stdiff_model(target, config, device)
         yield source, target_model, target, None, root, target["training_settings"]["model_seed"]
 
 
@@ -377,9 +387,10 @@ def _atomic_resume_file(path):
 class _SpotResume:
     """A locked, ordered prefix of fully evaluated spots for one fold."""
 
-    def __init__(self, directory, run_metadata):
+    def __init__(self, directory, run_metadata, *, group_key="target_seed"):
         self.directory = directory
         self.run_metadata = run_metadata
+        self.group_key = group_key
 
     def lock(self):
         from filelock import FileLock
@@ -430,7 +441,7 @@ class _SpotResume:
         rows = metadata["rows"]
         if (
             metadata["signature"] != self.signature or metadata["spot_index"] != spot
-            or [row["target_seed"] for row in rows] != self.seed_order
+            or [row[self.group_key] for row in rows] != self.seed_order
             or any(row["spot_index"] != spot or row["spot"] != spot_name for row in rows)
             or any(
                 values.shape != (self.dimensions,) or not np.issubdtype(values.dtype, np.floating)
@@ -477,10 +488,10 @@ def _resume_runtime(method, device):
     }
 
 
-def _evaluate_paths(args, source, references, partitions, method, adapter, device, *,
-                    translation_diagnostics=False, resume=None, reference_adapter=None, sample_cache=None):
+def path_sampling_plan(args, source, test_indices, method, device):
+    """Share the same time grid, noise stream, sampler and risk estimator across experiments."""
     dimensions = int(source.missing_mask.sum())
-    spots, waves, probes, times = _evaluation_plan(args, np.asarray(partitions[-1]), dimensions)
+    spots, waves, probes, times = _evaluation_plan(args, np.asarray(test_indices), dimensions)
     if method == "stdiff":
         from model import build_noise_scheduler
 
@@ -492,9 +503,31 @@ def _evaluate_paths(args, source, references, partitions, method, adapter, devic
         scheduler = build_noise_scheduler("stdiff", n_steps)
         conditions = build_masked_condition(source.target_expression[spots.tolist()], source.observed_mask)
         inputs = ((spot, condition, None) for spot, condition in zip(spots, conditions))
+
+        def draw(spot, condition, noise, model, calibration=None):
+            path = _stdiff_snapshots(args, model, scheduler, condition, source, spot, steps, device, calibration)
+            return path, path[-1]
+
+        compare = _snapshot_time_scores
     else:
         inputs = _spot_inputs(args, source, spots)
-    missing = source.missing_mask.to(device)
+        missing = source.missing_mask.to(device)
+
+        def draw(spot, condition, noise, model, calibration=None):
+            states, velocity, endpoint = _path_samples(
+                model, condition, missing, noise, times, args.batch_size,
+                calibration=calibration, include_endpoint=True,
+            )
+            return (states, velocity), endpoint
+
+        compare = _flow_time_scores
+    return spots, times, inputs, draw, partial(compare, args, times=times, waves=waves, probes=probes)
+
+
+def _evaluate_paths(args, source, references, partitions, method, adapter, device, *,
+                    translation_diagnostics=False, resume=None, reference_adapter=None, sample_cache=None):
+    dimensions = int(source.missing_mask.sum())
+    spots, times, inputs, draw, compare = path_sampling_plan(args, source, partitions[-1], method, device)
     target_names = {seed: f"target_{seed}" for seed in references}
     mean_ablations = ("input_only", "output_only")
     endpoints = {name: [] for name in ("baseline", "calibrated", *target_names.values())}
@@ -512,22 +545,7 @@ def _evaluate_paths(args, source, references, partitions, method, adapter, devic
         return evaluation_draws(draws).mean(axis=0, dtype=np.float64)
 
     def evaluate_spot(spot, condition, noise):
-        if method == "stdiff":
-            def sample(model, calibration=None):
-                path = _stdiff_snapshots(args, model, scheduler, condition, source, spot, steps, device, calibration)
-                return path, path[-1]
-
-            compare = _snapshot_time_scores
-        else:
-            def sample(model, calibration=None):
-                states, velocity, endpoint = _path_samples(
-                    model, condition, missing, noise, times, args.batch_size,
-                    calibration=calibration, include_endpoint=True,
-                )
-                return (states, velocity), endpoint
-
-            compare = _flow_time_scores
-
+        sample = partial(draw, spot, condition, noise)
         if sample_cache is not None:
             raw_sample = sample
 
@@ -551,36 +569,16 @@ def _evaluate_paths(args, source, references, partitions, method, adapter, devic
         for seed, sampler in references.items():
             target, draws = sample(sampler, reference_adapter)
             predictions[target_names[seed]] = endpoint_mean(draws)
-            for row in compare(args, base, calibrated, target, times, waves, probes):
+            for row in compare(base, calibrated, target):
                 for column in ("L_path_base", "L_path_calibrated", "G_dyn"):
                     row[f"{column}_per_gene"] = row[column] / dimensions
                 spot_rows.append({"target_seed": seed, "spot_index": int(spot), "spot": source.spot_names[spot], **row})
         return spot_rows, predictions
 
-    if resume is not None:
-        resume.prepare(spots, times, references, endpoints, dimensions, args.num_times)
-        if resume.completed:
-            print(f"Fold {args.fold}: resuming with {resume.completed} of {len(spots)} committed spots.")
-    rows = []
-    progress = tqdm(inputs, total=len(spots), desc=f"Fold {args.fold}", unit="spot", disable=args.no_progress)
-    for position, (spot, condition, noise) in enumerate(progress):
-        # Advancing inputs also replays the original Flow noise stream for cached spots.
-        saved = None if resume is None else resume.read(position, int(spot), source.spot_names[spot])
-        if saved is None:
-            spot_rows, predictions = evaluate_spot(spot, condition, noise)
-            if resume is not None:
-                resume.save(position, spot, spot_rows, predictions)
-        else:
-            spot_rows, predictions = saved
-        rows.extend(spot_rows)
-        for name, values in endpoints.items():
-            values.append(predictions[name])
-    detail = pd.DataFrame(rows)
-    if not np.isfinite(detail[list(RISK_COLUMNS)]).all().all():
-        raise FloatingPointError("Nonfinite path risks or weak residuals.")
-    # Time weights integrate one conditional path. Every selected spot has equal weight.
-    weighted = detail[list(RISK_COLUMNS)].multiply(detail["time_weight"], axis=0)
-    by_seed = weighted.groupby(detail["target_seed"]).sum().divide(len(spots))
+    detail, by_seed = collect_spots(
+        args, source, spots, times, inputs, evaluate_spot, references, endpoints, resume,
+    )
+    missing = source.missing_mask.to(device)
     raw_truth = source.target_expression[spots.tolist()][:, missing].cpu().numpy()
     truth = unit_expression(raw_truth)
     genes = np.asarray(source.genes)[source.missing_mask.numpy()].tolist()
@@ -617,6 +615,34 @@ def _evaluate_paths(args, source, references, partitions, method, adapter, devic
                 for name in ("baseline", "calibrated")
             }
     return spots, times, detail, by_seed, gene_scores, completion, target_scores, diagnostics
+
+
+def collect_spots(args, source, spots, times, inputs, evaluate_spot, groups, endpoints, resume, *,
+                  group_key="target_seed"):
+    """Replay or evaluate matched spots, then integrate with equal weight per spot."""
+    if resume is not None:
+        resume.prepare(spots, times, groups, endpoints, int(source.missing_mask.sum()), args.num_times)
+        if resume.completed:
+            print(f"Fold {args.fold}: resuming with {resume.completed} of {len(spots)} committed spots.")
+    rows = []
+    progress = tqdm(inputs, total=len(spots), desc=f"Fold {args.fold}", unit="spot", disable=args.no_progress)
+    for position, (spot, condition, noise) in enumerate(progress):
+        # Advancing inputs also replays the original Flow noise stream for cached spots.
+        saved = None if resume is None else resume.read(position, int(spot), source.spot_names[spot])
+        if saved is None:
+            spot_rows, predictions = evaluate_spot(spot, condition, noise)
+            if resume is not None:
+                resume.save(position, spot, spot_rows, predictions)
+        else:
+            spot_rows, predictions = saved
+        rows.extend(spot_rows)
+        for name, values in endpoints.items():
+            values.append(predictions[name])
+    detail = pd.DataFrame(rows)
+    if not np.isfinite(detail[list(RISK_COLUMNS)]).all().all():
+        raise FloatingPointError("Nonfinite path risks or weak residuals.")
+    weighted = detail[list(RISK_COLUMNS)].multiply(detail["time_weight"], axis=0)
+    return detail, weighted.groupby(detail[group_key]).sum().divide(len(spots))
 
 
 @contextmanager
@@ -811,9 +837,10 @@ def summarize(fold_dirs, output_dir):
     print(destination / "summary.json")
 
 
-def add_sampling_arguments(run):
+def add_sampling_arguments(run, *, require_targets=True):
     run.add_argument("--source-run-dir", required=True)
-    run.add_argument("--target-run-dir", action="append", required=True, help="Repeat for distinct target training seeds.")
+    if require_targets:
+        run.add_argument("--target-run-dir", action="append", required=True, help="Repeat for distinct target training seeds.")
     run.add_argument("--device")
     run.add_argument("--max-spots", type=int, default=0, help="0: all held-out ST spots.")
     run.add_argument("--num-times", type=int, default=8, help="ODE time points or stochastic-chain snapshot intervals.")
